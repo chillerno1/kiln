@@ -1,0 +1,120 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 620" width="920" height="620" role="img" aria-label="kiln Zig 0.17.1 + Metal 4.0 NAX Multi-Modal Inference Benchmarks on Apple M5 Ultra">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0d1117"/>
+      <stop offset="100%" stop-color="#080b0f"/>
+    </linearGradient>
+    <linearGradient id="emberBar" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#ea580c"/>
+      <stop offset="100%" stop-color="#fbbf24"/>
+    </linearGradient>
+    <linearGradient id="tealBar" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#059669"/>
+      <stop offset="100%" stop-color="#2dd4bf"/>
+    </linearGradient>
+    <linearGradient id="blueBar" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#2563eb"/>
+      <stop offset="100%" stop-color="#60a5fa"/>
+    </linearGradient>
+    <linearGradient id="purpleBar" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#7c3aed"/>
+      <stop offset="100%" stop-color="#c084fc"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="920" height="620" rx="14" fill="url(#bgGrad)" stroke="#30363d" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <circle cx="36" cy="34" r="6" fill="url(#emberBar)"/>
+  <text x="52" y="40" fill="#f0f6fc" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="20" font-weight="700">kiln · Zig 0.17.1 + Metal 4.0 (NAX) Multi-Modal Benchmark</text>
+  <text x="28" y="62" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12">Apple M5 Ultra (64 GPU Cores · 256 GiB Unified RAM · 882.5 GB/s Copy · 157.9 TOP/s INT8 NAX) · Zero Python</text>
+
+  <!-- 4 Top KPI Cards -->
+  <g transform="translate(28, 80)">
+    <rect width="204" height="86" rx="10" fill="#161b22" stroke="#30363d"/>
+    <text x="16" y="24" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="600">QWEN4-35B-A3B · DFLASH2</text>
+    <text x="16" y="54" fill="#fbbf24" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="23" font-weight="700">394.6 tok/s</text>
+    <text x="16" y="72" fill="#3fb950" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">884.9 tok/s @ C=64 · 2.26ms TTFT</text>
+  </g>
+
+  <g transform="translate(248, 80)">
+    <rect width="204" height="86" rx="10" fill="#161b22" stroke="#30363d"/>
+    <text x="16" y="24" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="600">INKLING-2-MINI · 1M CTX</text>
+    <text x="16" y="54" fill="#2dd4bf" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="23" font-weight="700">149.0 tok/s</text>
+    <text x="16" y="72" fill="#3fb950" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">+46% vs oMLX · 24.3 GiB @ 1M Q4</text>
+  </g>
+
+  <g transform="translate(468, 80)">
+    <rect width="204" height="86" rx="10" fill="#161b22" stroke="#30363d"/>
+    <text x="16" y="24" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="600">STABLE AUDIO 3 MEDIUM</text>
+    <text x="16" y="54" fill="#60a5fa" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="23" font-weight="700">104.0× RT</text>
+    <text x="16" y="72" fill="#3fb950" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">140ms 5s WAV · 2.11× Official MLX</text>
+  </g>
+
+  <g transform="translate(688, 80)">
+    <rect width="204" height="86" rx="10" fill="#161b22" stroke="#30363d"/>
+    <text x="16" y="24" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="600">YUE2-4.6B · SPLIT Q8_0</text>
+    <text x="16" y="54" fill="#c084fc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="23" font-weight="700">197.3 tok/s</text>
+    <text x="16" y="72" fill="#3fb950" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">5.97× RT Draft · 1,082 GB/s GEMV</text>
+  </g>
+
+  <!-- Section 1: Qwen4-35B-A3B -->
+  <text x="28" y="200" fill="#f0f6fc" font-family="ui-sans-serif, -apple-system, sans-serif" font-size="13.5" font-weight="700">Qwen4-35B-A3B (oQ4e · 30L GDN + 10L Paged QSA + 0 GiB Host-PLE)</text>
+
+  <g transform="translate(28, 214)" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5">
+    <text x="0" y="15" fill="#c9d1d9">Plain Decode (C=1)</text>
+    <rect x="210" y="2" width="128" height="18" rx="4" fill="#21262d"/>
+    <rect x="210" y="2" width="128" height="18" rx="4" fill="url(#emberBar)" opacity="0.7"/>
+    <text x="348" y="15" fill="#e6edf3" font-weight="600">175.2 tok/s</text>
+
+    <text x="0" y="43" fill="#c9d1d9">Built-in MTP (d=2)</text>
+    <rect x="210" y="30" width="182" height="18" rx="4" fill="url(#emberBar)" opacity="0.85"/>
+    <text x="402" y="43" fill="#e6edf3" font-weight="600">249.3 tok/s  (1.42×)</text>
+
+    <text x="0" y="71" fill="#c9d1d9">DFlash2 Spec (d=7)</text>
+    <rect x="210" y="58" width="288" height="18" rx="4" fill="url(#emberBar)"/>
+    <text x="508" y="71" fill="#fbbf24" font-weight="700">394.6 tok/s  (2.25× · 200/200 bit-exact)</text>
+
+    <text x="0" y="99" fill="#c9d1d9">Continuous Batch (C=64)</text>
+    <rect x="210" y="86" width="520" height="18" rx="4" fill="url(#emberBar)"/>
+    <text x="740" y="99" fill="#fbbf24" font-weight="700">884.9 tok/s  (7,365 tok/s prefill)</text>
+  </g>
+
+  <!-- Section 2: Inkling 2 Mini -->
+  <text x="28" y="346" fill="#f0f6fc" font-family="ui-sans-serif, -apple-system, sans-serif" font-size="13.5" font-weight="700">Inkling 2 Mini (48-Visit Looped Hybrid SWA + NVFP4 MoE vs oMLX 0.8.3)</text>
+
+  <g transform="translate(28, 360)" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5">
+    <text x="0" y="15" fill="#8b949e">oMLX 0.8.3 (Plain / Spec)</text>
+    <rect x="210" y="2" width="146" height="18" rx="4" fill="#30363d"/>
+    <text x="366" y="15" fill="#8b949e">60.8 / 102.3 tok/s · 6,600 ms load</text>
+
+    <text x="0" y="43" fill="#c9d1d9">kiln inkling (Plain L=1)</text>
+    <rect x="210" y="30" width="225" height="18" rx="4" fill="url(#tealBar)" opacity="0.8"/>
+    <text x="445" y="43" fill="#e6edf3" font-weight="600">94.0 tok/s  (+54.7% · 311 ms mmap load)</text>
+
+    <text x="0" y="71" fill="#c9d1d9">kiln inkling + DSpark</text>
+    <rect x="210" y="58" width="358" height="18" rx="4" fill="url(#tealBar)"/>
+    <text x="578" y="71" fill="#2dd4bf" font-weight="700">149.0 tok/s (+45.7% · 5,380 tok/s 4K prefill)</text>
+  </g>
+
+  <!-- Section 3: Multi-Model Audio (SA3 + YuE2) -->
+  <text x="28" y="466" fill="#f0f6fc" font-family="ui-sans-serif, -apple-system, sans-serif" font-size="13.5" font-weight="700">Audio Generation (Stable Audio 3 Medium 44.1 kHz &amp; YuE2-4.6B 48 kHz Stereo)</text>
+
+  <g transform="translate(28, 480)" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5">
+    <text x="0" y="15" fill="#8b949e">Official MLX 0.32.5 (5s T2A)</text>
+    <rect x="210" y="2" width="296" height="18" rx="4" fill="#30363d"/>
+    <text x="516" y="15" fill="#8b949e">295.9 ms (16.9× RT)</text>
+
+    <text x="0" y="43" fill="#c9d1d9">kiln audio SA3 (5s T2A)</text>
+    <rect x="210" y="30" width="140" height="18" rx="4" fill="url(#blueBar)"/>
+    <text x="360" y="43" fill="#60a5fa" font-weight="700">140.1 ms (35.7× RT · 2.11× faster, lower is better)</text>
+
+    <text x="0" y="71" fill="#c9d1d9">kiln audio YuE2 (30s Song)</text>
+    <rect x="210" y="58" width="242" height="18" rx="4" fill="url(#purpleBar)"/>
+    <text x="462" y="71" fill="#c084fc" font-weight="700">5.03s Draft / 6.09s Full (Q8_0 + Fast VAE · 2.68× over BF16 baseline)</text>
+  </g>
+
+  <!-- Footer -->
+  <line x1="28" y1="578" x2="892" y2="578" stroke="#21262d" stroke-width="1"/>
+  <text x="28" y="599" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">Single stripped arm64 binary + 4 Metal 4.0 metallibs · Hardware GPU timestamps (GPUEndTime - GPUStartTime) · MIT License</text>
+</svg>

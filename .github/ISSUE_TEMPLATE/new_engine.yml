@@ -1,0 +1,27 @@
+name: New Model Engine Proposal
+description: Propose a new model family plugin (`StreamEngine` or `StepJobBackend`) for kiln
+labels: ["enhancement", "engine"]
+body:
+  - type: input
+    id: model
+    attributes:
+      label: Upstream Model & Checkpoint Format
+      placeholder: "e.g. FLUX.2-dev (Safetensors BF16/Q8), Qwen3.8-VL (Safetensors oQ4e)"
+    validations:
+      required: true
+  - type: dropdown
+    id: contract
+    attributes:
+      label: Serving Contract
+      options:
+        - StreamEngine (Autoregressive text / VLM / code streaming)
+        - StepJobBackend (Diffusion / audio / image / OCR / ASR step job)
+    validations:
+      required: true
+  - type: textarea
+    id: roofline
+    attributes:
+      label: Memory & Roofline Estimate
+      description: Active weight bytes/step, state/KV footprint, and binding hardware resource (bandwidth vs NAX compute).
+    validations:
+      required: true

@@ -1,0 +1,66 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 430" width="920" height="430" role="img" aria-label="kiln Monorepo System Architecture">
+  <defs>
+    <linearGradient id="bgArch" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0d1117"/>
+      <stop offset="100%" stop-color="#090c10"/>
+    </linearGradient>
+    <linearGradient id="accentBorder" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#ea580c"/>
+      <stop offset="50%" stop-color="#2dd4bf"/>
+      <stop offset="100%" stop-color="#60a5fa"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="920" height="430" rx="14" fill="url(#bgArch)" stroke="#30363d" stroke-width="1.5"/>
+
+  <text x="28" y="36" fill="#f0f6fc" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="18" font-weight="700">kiln Architecture — "Shared Core &amp; Contracts, Static Single-CB Forward Graphs"</text>
+  <rect x="28" y="48" width="864" height="2" fill="url(#accentBorder)" opacity="0.8"/>
+
+  <!-- Layer 1: Unified Entry & Multiplexed HTTP/SSE Gateway -->
+  <g transform="translate(28, 66)">
+    <rect width="864" height="62" rx="10" fill="#161b22" stroke="#30363d"/>
+    <text x="18" y="24" fill="#fbbf24" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="700">CLI &amp; MULTIPLEXED GATEWAY (main.zig · engines/gateway.zig)</text>
+    <text x="18" y="45" fill="#c9d1d9" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5">kiln serve (unified single-port)  |  kiln &lt;qwen4|inkling|audio&gt; (dedicated port/CLI)  |  kiln bench-hw  |  kiln kb</text>
+  </g>
+
+  <!-- Layer 2: Model Family Engines -->
+  <g transform="translate(28, 144)">
+    <rect width="276" height="96" rx="10" fill="#161b22" stroke="#ea580c" stroke-opacity="0.7"/>
+    <text x="16" y="24" fill="#fbbf24" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="700">engines/qwen4 (StreamEngine)</text>
+    <text x="16" y="44" fill="#c9d1d9" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">• 30L WY GDN + 10L Paged QSA</text>
+    <text x="16" y="62" fill="#c9d1d9" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">• Host-PLE mmap (MADV_RANDOM)</text>
+    <text x="16" y="80" fill="#c9d1d9" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">• MTP + DFlash2 + C=64 Batch</text>
+
+    <rect x="294" width="276" height="96" rx="10" fill="#161b22" stroke="#10b981" stroke-opacity="0.7"/>
+    <text x="310" y="24" fill="#2dd4bf" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="700">engines/inkling (StreamEngine)</text>
+    <text x="310" y="44" fill="#c9d1d9" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">• 48-Visit Looped Hybrid SWA</text>
+    <text x="310" y="62" fill="#c9d1d9" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">• 1M Context Q4/Q8/BF16 KV</text>
+    <text x="310" y="80" fill="#c9d1d9" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">• Strip Convs + DSpark Draft</text>
+
+    <rect x="588" width="276" height="96" rx="10" fill="#161b22" stroke="#3b82f6" stroke-opacity="0.7"/>
+    <text x="604" y="24" fill="#60a5fa" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="700">engines/audio (StepJobBackend)</text>
+    <text x="604" y="44" fill="#c9d1d9" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">• SA3 Medium &amp; Small + LoRA/DoRA</text>
+    <text x="604" y="62" fill="#c9d1d9" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">• YuE2-4.6B BF16 &amp; Split Q8_0</text>
+    <text x="604" y="80" fill="#c9d1d9" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">• Async 202 Jobs + SSE + WAV</text>
+  </g>
+
+  <!-- Layer 3: Shared Core & Optimization KB -->
+  <g transform="translate(28, 256)">
+    <rect width="570" height="76" rx="10" fill="#161b22" stroke="#30363d"/>
+    <text x="16" y="23" fill="#e6edf3" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="700">core/ · Zero-Copy Loaders, Decode, KV &amp; UMA Residency</text>
+    <text x="16" y="44" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">KILNW001 16KiB mmap + madvise · Safetensors/GGUF/NPZ · PagedKvScheduler (BF16/Q8/Q4/K8V4)</text>
+    <text x="16" y="62" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">DepthController (VL1) · Ratio-of-Sums SpecGovernor · Leviathan Sampler · ResidencyManager</text>
+
+    <rect x="588" width="276" height="76" rx="10" fill="#161b22" stroke="#8b5cf6" stroke-opacity="0.7"/>
+    <text x="604" y="23" fill="#c084fc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="700">kb/ &amp; harness/ (802 Cards)</text>
+    <text x="604" y="44" fill="#c9d1d9" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">• Non-Zero Flush A-B-B-A Timer</text>
+    <text x="604" y="62" fill="#c9d1d9" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">• Metal4 NAX + UMA Tier Filter</text>
+  </g>
+
+  <!-- Layer 4: Metal 4.0 NAX Hardware Substrate -->
+  <g transform="translate(28, 348)">
+    <rect width="864" height="60" rx="10" fill="#11161d" stroke="#30363d"/>
+    <text x="18" y="24" fill="#2dd4bf" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="700">METAL 4.0 (NAX) RUNTIME &amp; SHADER HEADERS (core/metal/metal_bridge.m · shaders/include/*.h)</text>
+    <text x="18" y="44" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">mpp::tensor_ops::matmul2d (FP16/BF16/FP32/INT8) · C psoTable · Static PSO Spill Gate · Single-CB Execution</text>
+  </g>
+</svg>

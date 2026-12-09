@@ -1,0 +1,30 @@
+name: Bug / Numerical Parity Report
+description: Report a kernel bug, numerical parity regression, or HTTP/SSE protocol issue
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component / Engine
+      options:
+        - core (Metal 4.0 runtime / weights / KV / KB)
+        - engines/qwen4 (Qwen4-35B-A3B)
+        - engines/inkling (Inkling 2 Mini)
+        - engines/audio (Stable Audio 3 / YuE2)
+        - gateway (kiln serve)
+    validations:
+      required: true
+  - type: input
+    id: hardware
+    attributes:
+      label: Apple Silicon Chip & macOS Version
+      placeholder: "e.g. Apple M5 Ultra (64 GPU cores, 256 GiB), macOS 27.2"
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction Steps & Observed Output
+      description: Include the exact `kiln` command, seed, and observed vs expected output.
+    validations:
+      required: true

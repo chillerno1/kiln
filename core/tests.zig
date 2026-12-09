@@ -1,0 +1,360 @@
+const std = @import("std");
+const kiln = @import("root.zig");
+const engines = @import("../engines/registry.zig");
+const test_options = @import("test_options");
+
+fn openTestMetal() !kiln.metal.MetalCtx {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const raw = test_options.metallib;
+    if (raw.len >= buf.len) return error.PathTooLong;
+    @memcpy(buf[0..raw.len], raw);
+    buf[raw.len] = 0;
+    return kiln.metal.MetalCtx.init(buf[0..raw.len :0]);
+}
+
+test "Metal 4.0 static PSO resource gate passes on all core kernels" {
+    const ctx = try openTestMetal();
+    defer ctx.deinit();
+    try std.testing.expect(ctx.deviceName().len > 0);
+    try std.testing.expect(ctx.workingSetSize() > (1 << 30));
+
+    for (std.enums.values(kiln.gemm.Variant)) |v| {
+        const k = try kiln.gemm.Kernel.load(ctx, v);
+        const info = try ctx.pipelineInfo(k.id);
+        try info.checkGate(128, 32768);
+    }
+
+    for ([_][:0]const u8{
+        "kiln_bench_bw_copy",
+        "kiln_bench_nax_bf16",
+        "kiln_bench_nax_f16",
+        "kiln_bench_nax_i8",
+        "kiln_rmsnorm_bf16",
+        "kiln_argmax_stage1_bf16",
+        "kiln_argmax_stage2",
+    }) |name| {
+        const kid = try ctx.getKernel(name);
+        const info = try ctx.pipelineInfo(kid);
+        try info.checkGate(256, 32768);
+    }
+}
+
+test "Metal 4.0 NAX BF16 GEMM handles ragged dynamic edge slices + FP32 bias + residual" {
+    const ctx = try openTestMetal();
+    defer ctx.deinit();
+
+    const M: u32 = 37;
+    const N: u32 = 69;
+    const K: u32 = 132;
+
+    const a_buf = try ctx.allocShared(M * K * 2);
+    defer a_buf.deinit();
+    const b_buf = try ctx.allocShared(N * K * 2);
+    defer b_buf.deinit();
+    const bias_buf = try ctx.allocShared(N * 4);
+    defer bias_buf.deinit();
+    const c_buf = try ctx.allocShared(M * N * 4);
+    defer c_buf.deinit();
+
+    const a = a_buf.asSlice(u16);
+    const b = b_buf.asSlice(u16);
+    const bias = bias_buf.asSlice(f32);
+    const c = c_buf.asSlice(f32);
+
+    for (a, 0..) |*v, i| v.* = kiln.gemm.f32ToBf16((@as(f32, @floatFromInt(i % 11)) - 5.0) * 0.25);
+    for (b, 0..) |*v, i| v.* = kiln.gemm.f32ToBf16((@as(f32, @floatFromInt((i * 3) % 9)) - 4.0) * 0.25);
+    for (bias, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i)) * 0.125;
+    for (c, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i % 7)) * -0.5;
+
+    var expected = try std.testing.allocator.alloc(f32, M * N);
+    defer std.testing.allocator.free(expected);
+    for (0..M) |m| {
+        for (0..N) |n| {
+            var acc: f32 = 0.0;
+            for (0..K) |k| {
+                acc += kiln.gemm.bf16ToF32(a[m * K + k]) * kiln.gemm.bf16ToF32(b[n * K + k]);
+            }
+            expected[m * N + n] = acc + bias[n] + c[m * N + n];
+        }
+    }
+
+    const kernel = try kiln.gemm.Kernel.load(ctx, .kiln_gemm_bf16_f32_nax);
+    try ctx.begin(false);
+    errdefer ctx.discard();
+    try kiln.gemm.dispatch(
+        ctx,
+        kernel,
+        .{ .M = M, .N = N, .K = K, .flags = kiln.gemm.flag_bias_f32 | kiln.gemm.flag_residual },
+        .whole(&a_buf),
+        .whole(&b_buf),
+        .whole(&c_buf),
+        .whole(&bias_buf),
+    );
+    const gpu_ms = try ctx.commitWait();
+    try std.testing.expect(gpu_ms >= 0.0);
+
+    for (expected, c) |exp, got| {
+        try std.testing.expectApproxEqAbs(exp, got, 1e-4);
+    }
+}
+
+test "Metal 4.0 skinny BF16 decode GEMV (M=3) matches CPU reference" {
+    const ctx = try openTestMetal();
+    defer ctx.deinit();
+
+    const M: u32 = 3;
+    const N: u32 = 96;
+    const K: u32 = 256;
+
+    const a_buf = try ctx.allocShared(M * K * 2);
+    defer a_buf.deinit();
+    const b_buf = try ctx.allocShared(N * K * 2);
+    defer b_buf.deinit();
+    const c_buf = try ctx.allocShared(M * N * 4);
+    defer c_buf.deinit();
+
+    const a = a_buf.asSlice(u16);
+    const b = b_buf.asSlice(u16);
+    for (a, 0..) |*v, i| v.* = kiln.gemm.f32ToBf16((@as(f32, @floatFromInt(i % 13)) - 6.0) * 0.125);
+    for (b, 0..) |*v, i| v.* = kiln.gemm.f32ToBf16((@as(f32, @floatFromInt((i * 5) % 15)) - 7.0) * 0.125);
+
+    const kernel = try kiln.gemm.Kernel.load(ctx, .kiln_gemm_bf16_f32_decode);
+    try ctx.begin(false);
+    errdefer ctx.discard();
+    try kiln.gemm.dispatch(ctx, kernel, .{ .M = M, .N = N, .K = K, .flags = 0 }, .whole(&a_buf), .whole(&b_buf), .whole(&c_buf), null);
+    _ = try ctx.commitWait();
+
+    const c = c_buf.asSlice(f32);
+    for (0..M) |m| {
+        for (0..N) |n| {
+            var acc: f32 = 0.0;
+            for (0..K) |k| {
+                acc += kiln.gemm.bf16ToF32(a[m * K + k]) * kiln.gemm.bf16ToF32(b[n * K + k]);
+            }
+            try std.testing.expectApproxEqAbs(acc, c[m * N + n], 1e-4);
+        }
+    }
+}
+
+test "Metal 4.0 RMSNorm (1+w convention) and deterministic lowest-index multi-block Argmax" {
+    const ctx = try openTestMetal();
+    defer ctx.deinit();
+
+    // 1. RMSNorm unit-offset test
+    const dim: u32 = 512;
+    const x_buf = try ctx.allocShared(dim * 2);
+    defer x_buf.deinit();
+    const w_buf = try ctx.allocShared(dim * 2);
+    defer w_buf.deinit();
+    const y_buf = try ctx.allocShared(dim * 2);
+    defer y_buf.deinit();
+
+    const x = x_buf.asSlice(u16);
+    const w = w_buf.asSlice(u16);
+    var sum_sq: f32 = 0.0;
+    for (0..dim) |i| {
+        const xf = (@as(f32, @floatFromInt(i % 19)) - 9.0) * 0.25;
+        x[i] = kiln.gemm.f32ToBf16(xf);
+        w[i] = kiln.gemm.f32ToBf16(0.125);
+        const qx = kiln.gemm.bf16ToF32(x[i]);
+        sum_sq += qx * qx;
+    }
+    const inv_rms = 1.0 / @sqrt(sum_sq / @as(f32, @floatFromInt(dim)) + 1e-6);
+
+    const k_rms = try ctx.getKernel("kiln_rmsnorm_bf16");
+    const rms_p: kiln.abi.KilnRmsNormParams = .{
+        .rows = 1,
+        .dim = dim,
+        .eps = 1e-6,
+        .flags = kiln.abi.KILN_RMSNORM_UNIT_OFFSET,
+    };
+    try ctx.begin(false);
+    errdefer ctx.discard();
+    ctx.setBuf(&x_buf, 0, 0);
+    ctx.setBuf(&w_buf, 0, 1);
+    ctx.setBuf(&y_buf, 0, 2);
+    ctx.setParams(kiln.abi.KilnRmsNormParams, &rms_p, 3);
+    ctx.dispatchThreadgroups(k_rms, .{ 1, 1, 1 }, .{ 256, 1, 1 });
+    _ = try ctx.commitWait();
+
+    const y = y_buf.asSlice(u16);
+    for (0..dim) |i| {
+        const exp = kiln.gemm.f32ToBf16(kiln.gemm.bf16ToF32(x[i]) * inv_rms * 1.125);
+        try std.testing.expectApproxEqAbs(kiln.gemm.bf16ToF32(exp), kiln.gemm.bf16ToF32(y[i]), 2e-2);
+    }
+
+    // 2. Deterministic multi-chunk Argmax tie-breaking test:
+    // Place identical peak value `7.5` across 3 different chunks (indices 17, 1500, 7200);
+    // stage1 + stage2 MUST deterministically select index 17 (lowest index wins).
+    const vocab: u32 = 8192;
+    const chunks: u32 = 16;
+    const logits_buf = try ctx.allocShared(vocab * 2);
+    defer logits_buf.deinit();
+    const partials_buf = try ctx.allocShared(chunks * 8);
+    defer partials_buf.deinit();
+    const out_buf = try ctx.allocShared(4);
+    defer out_buf.deinit();
+
+    const logits = logits_buf.asSlice(u16);
+    for (logits) |*v| v.* = kiln.gemm.f32ToBf16(-2.0);
+    logits[7200] = kiln.gemm.f32ToBf16(7.5);
+    logits[1500] = kiln.gemm.f32ToBf16(7.5);
+    logits[17] = kiln.gemm.f32ToBf16(7.5);
+
+    const k_arg1 = try ctx.getKernel("kiln_argmax_stage1_bf16");
+    const k_arg2 = try ctx.getKernel("kiln_argmax_stage2");
+    const arg_p: kiln.abi.KilnArgmaxParams = .{
+        .rows = 1,
+        .vocab_size = vocab,
+        .num_chunks = chunks,
+        .softcap = 30.0,
+    };
+
+    try ctx.begin(false);
+    errdefer ctx.discard();
+    ctx.setBuf(&logits_buf, 0, 0);
+    ctx.setBuf(&partials_buf, 0, 1);
+    ctx.setParams(kiln.abi.KilnArgmaxParams, &arg_p, 2);
+    ctx.dispatchThreadgroups(k_arg1, .{ chunks, 1, 1 }, .{ 256, 1, 1 });
+    ctx.setBuf(&partials_buf, 0, 0);
+    ctx.setBuf(&out_buf, 0, 1);
+    ctx.setParams(kiln.abi.KilnArgmaxParams, &arg_p, 2);
+    ctx.dispatchThreadgroups(k_arg2, .{ 1, 1, 1 }, .{ 256, 1, 1 });
+    _ = try ctx.commitWait();
+
+    try std.testing.expectEqual(@as(u32, 17), out_buf.asSlice(u32)[0]);
+}
+
+test "KILNW001 zero-copy container maps directly into Metal wrapNoCopy" {
+    const ctx = try openTestMetal();
+    defer ctx.deinit();
+
+    const alloc = std.testing.allocator;
+    const raw_payload = "kiln-zero-copy-payload-verification";
+    const blob = try kiln.container.buildContainerAlloc(
+        alloc,
+        "{\"engine\":\"kiln\",\"tensors\":[]}",
+        raw_payload,
+    );
+    defer alloc.free(blob);
+
+    const parsed = try kiln.container.parseContainerBytes(blob);
+    try std.testing.expectEqual(@as(usize, 16384), parsed.payload_offset);
+    try std.testing.expectEqual(@as(usize, 16384), parsed.payload_bytes);
+
+    const payload_window = blob[parsed.payload_offset..][0..parsed.payload_bytes];
+    const gpu_buf = try ctx.wrapNoCopy(payload_window);
+    defer gpu_buf.deinit();
+    try std.testing.expectEqualStrings(raw_payload, gpu_buf.bytes()[0..raw_payload.len]);
+}
+
+test "SafetensorsView, SpecGovernor, DepthController VL1, PagedKvScheduler & cross-modality ResidencyManager" {
+    const alloc = std.testing.allocator;
+
+    // 1. Safetensors zero-copy parse
+    const header = "{\"w\":{\"dtype\":\"BF16\",\"shape\":[2,4],\"data_offsets\":[0,16]}}";
+    var st_blob: std.ArrayList(u8) = .empty;
+    defer st_blob.deinit(alloc);
+    var len_bytes: [8]u8 = undefined;
+    std.mem.writeInt(u64, &len_bytes, header.len, .little);
+    try st_blob.appendSlice(alloc, &len_bytes);
+    try st_blob.appendSlice(alloc, header);
+    try st_blob.appendNTimes(alloc, 0x3F, 16);
+
+    var st = try kiln.safetensors.SafetensorsView.parse(alloc, st_blob.items);
+    defer st.deinit(alloc);
+    const tv = st.get("w").?;
+    try std.testing.expectEqual(kiln.safetensors.DType.BF16, tv.dtype);
+    try std.testing.expectEqual(@as(usize, 8), tv.numel());
+
+    // 2. DepthController VL1 effectiveVerifyRows & SpecGovernor ratio-of-sums cutoff
+    var ctrl = kiln.spec.DepthController.init(.dflash2, null, 7);
+    const eff_rows = ctrl.effectiveVerifyRows(7, 0.25);
+    try std.testing.expect(eff_rows >= 2 and eff_rows < 8);
+
+    var gov: kiln.spec.SpecGovernor = .{};
+    gov.recordStep(false, 1, 6.0); // plain baseline = 6.0 ms/tok
+    for (0..10) |_| gov.recordStep(true, 1, 9.5); // bad speculative drag = 9.5 ms/tok
+    try std.testing.expect(!gov.shouldSpeculate(1));
+
+    // 3. PagedKvScheduler K8V4 accounting & conservative admission
+    try std.testing.expect(kiln.kv.KvCodec.k8v4.bytesPerTokenLayer(8, 128) < kiln.kv.KvCodec.q8.bytesPerTokenLayer(8, 128));
+    try std.testing.expect(kiln.kv.KvCodec.k8v4.bytesPerTokenLayer(8, 128) > kiln.kv.KvCodec.q4.bytesPerTokenLayer(8, 128));
+    var sched = try kiln.kv.PagedKvScheduler.init(alloc, 4, 32, 16);
+    defer sched.deinit();
+    try std.testing.expect(sched.canAdmit(512));
+    try std.testing.expect(!sched.canAdmit(513));
+    const slot = try sched.acquireSlot(64);
+    try sched.ensureKvCapacity(slot, 256);
+    try std.testing.expectEqual(@as(usize, 16), sched.freeBlocks());
+    sched.releaseSlot(slot);
+    try std.testing.expectEqual(@as(usize, 32), sched.freeBlocks());
+
+    // 4. Cross-modality UMA ResidencyManager LRU eviction (`StreamEngine` <-> `StepJobBackend`)
+    const ctx = try openTestMetal();
+    defer ctx.deinit();
+    const rctx: kiln.engine.RuntimeContext = .{
+        .metal = ctx,
+        .allocator = alloc,
+        .io = std.testing.io,
+    };
+
+    var residency: kiln.residency.ResidencyManager = .{};
+    var catalog: engines.BuiltinCatalog = .{
+        .probe_chat = .{ .arena_bytes = 2 << 20 },
+        .probe_job = .{ .arena_bytes = 2 << 20 },
+    };
+    try catalog.registerAll(&residency);
+    defer residency.unloadAll();
+    // Budget fits ONE 2 MiB engine + scratch, forcing LRU eviction when switching modalities!
+    residency.configureBudget(3 << 20, null);
+
+    _ = try residency.acquire(0, rctx, .{ .weight_bytes = 2 << 20, .scratch_bytes = 64 << 10 });
+    try std.testing.expect(catalog.probe_chat.buf != null);
+    residency.release(0);
+
+    _ = try residency.acquire(1, rctx, .{ .weight_bytes = 2 << 20, .scratch_bytes = 64 << 10 });
+    try std.testing.expect(catalog.probe_chat.buf == null); // Evicted cleanly!
+    try std.testing.expect(catalog.probe_job.buf != null);
+    residency.release(1);
+
+    // 5. KB UMA Tier Classification
+    try std.testing.expectEqual(kiln.kb.UmaTier.native_metal4, kiln.kb.classifyCard(true, "metal4-nax", "any", ""));
+    try std.testing.expectEqual(kiln.kb.UmaTier.tier_c_cuda, kiln.kb.classifyCard(false, "multi-gpu", "nvlink-allreduce", ""));
+    try std.testing.expectEqual(kiln.kb.UmaTier.tier_c_cuda, kiln.kb.classifyCard(false, "low-level-gpu", "sm120-sass-control-code", ""));
+    try std.testing.expectEqual(kiln.kb.UmaTier.tier_a_uma, kiln.kb.classifyCard(false, "speculative", "in-graph-verify-truncation", ""));
+    try std.testing.expectEqual(kiln.kb.UmaTier.tier_b_port, kiln.kb.classifyCard(false, "moe", "unique-expert-dedup", ""));
+}
+
+test "Order-swapped paired A-B-B-A benchmark harness runs with non-zero SLC flush" {
+    const ctx = try openTestMetal();
+    defer ctx.deinit();
+
+    const BenchCtx = struct {
+        buf: kiln.metal.MetalBuf,
+        k_copy: kiln.metal.KernelId,
+
+        fn runSmall(raw: *anyopaque, m: kiln.metal.MetalCtx) !f64 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const p: kiln.abi.KilnBwProbeParams = .{ .n_vec4 = 16384, ._pad0 = 0, ._pad1 = 0, ._pad2 = 0 };
+            try m.begin(false);
+            errdefer m.discard();
+            m.setBuf(&self.buf, 0, 0);
+            m.setBuf(&self.buf, 1 << 20, 1);
+            m.setParams(kiln.abi.KilnBwProbeParams, &p, 2);
+            m.dispatchThreadgroups(self.k_copy, .{ 64, 1, 1 }, .{ 256, 1, 1 });
+            return m.commitWait();
+        }
+    };
+
+    var bctx: BenchCtx = .{
+        .buf = try ctx.allocShared(4 << 20),
+        .k_copy = try ctx.getKernel("kiln_bench_bw_copy"),
+    };
+    defer bctx.buf.deinit();
+    kiln.bench.fillNonZeroPattern(bctx.buf.bytes(), 42);
+
+    const res = try kiln.bench.pairedAbba(ctx, 2, 16, &bctx, BenchCtx.runSmall, BenchCtx.runSmall);
+    try std.testing.expect(res.control_median_ms > 0.0);
+    try std.testing.expect(res.candidate_median_ms > 0.0);
+}

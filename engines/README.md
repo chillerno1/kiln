@@ -1,0 +1,23 @@
+# Engine Architecture & Extension Guide
+
+Each model family in `engines/<family>/` owns its architecture-specific static forward schedule and fused Metal 4.0 shaders (`engines/<family>/shaders/*.metal`), while linking against the single unified Metal 4.0 runtime (`core/metal/metal_bridge.m`) and shared `core/` primitives.
+
+## Included Production Engines
+
+| Engine Directory | Served Model IDs | Architecture & Capabilities |
+|---|---|---|
+| `engines/qwen4/` | `Qwen4-35B-A3B` | 40-layer `3+1` hybrid Gated DeltaNet (`30` FP32 recurrent layers) + paged Qwen Sparse Attention (`10` layers, `BF16`/`Q8`/`Q4` KV), 4-stream Hyper-Connections, host-mapped `MADV_RANDOM` PLE n-gram table (`0 GiB` GPU VRAM), 256-expert NAX MoE, built-in MTP & DFlash2 speculative decoding, `PrefixStateCache`, `C=1..64` continuous batching, OpenAI `/v1/chat/completions` & `/v1/completions` SSE (`reasoning_content` + schema-aware `tool_calls`). |
+| `engines/inkling/` | `inkling-2-mini` | 48-visit looped hybrid schedule (`40` sliding-window ring visits + `8` full causal visits, up to `1,048,576` context in `Q4`/`Q8`/`BF16` KV), strip convolutions, 72-expert NVFP4/NAX MoE, adaptive DSpark block drafting, OpenAI `/v1/chat/completions` SSE (`reasoning_content` + `tool_calls`) and `/tokenize` (`/v1/token/encode`). |
+| `engines/audio/` | `stable-audio-3-medium`<br>`stable-audio-3-sm-music`<br>`yue2-rs-ftw-4.6b` | Multi-model audio generation: `T5Gemma` + 24-layer Differential-Attention DiT + `SAME-L` / `SAME-S` (`44.1 kHz` stereo up to `380 s`, T2A, audio-to-audio, byte-exact-outside-mask inpainting, runtime `.safetensors` LoRA & DoRA adapters) and `YuE2-RS-FTW-4.6B` (`48 kHz` stereo lyrics-to-song, `BF16` & split-plane `Q8_0` 3-tower AR + Sound Flow + tiled SnakeBeta VAE) with LRU budget residency, async `202` jobs, SSE progress, cancellation, and `?sync=true` direct WAV streaming. |
+
+## Adding a New Engine Family
+
+1. **Choose the Serving Contract (`core/serve/engine.zig`)**:
+   - **`StreamEngine`** for autoregressive text / vision-language / coding models (`/v1/chat/completions`, `/v1/completions`, `/tokenize`).
+   - **`StepJobBackend`** for iterative / multi-stage media, speech, OCR, or embedding models (`/v1/jobs`, bounded `advance()` ticks, stage SSE progress, safe step-boundary cancellation).
+2. **Compile Shaders via `build_support.addMetal4Library()`**:
+   - Include shared headers from `shaders/include/` (`kiln_nax_gemm.h`, `kiln_reduce.h`, `kiln_roofline.h`) and translate your kernel parameter struct header via `b.addTranslateC`.
+3. **Register in `engines/gateway.zig` & `engines/registry.zig`**:
+   - Wire CLI flags/env vars in `core/main.zig` and add unit + live GPU parity tests to `build.zig` (`zig build test`).
+4. **Follow `kb/SKILL.md` & `kb/TRAPS.md`**:
+   - Run `kiln bench-hw`, query `kiln kb "<topic>"`, enforce `PipelineInfo.checkGate`, benchmark with `core.bench.pairedAbba` (order-swapped `A-B-B-A` with non-zero SLC flush), and pass all 5 verification gates before recording results in `ledger.jsonl`.

@@ -1,0 +1,12 @@
+# Normalize line endings
+* text=auto eol=lf
+
+# Accurate GitHub Linguist language classification
+*.zig linguist-language=Zig
+*.zon linguist-language=Zig
+*.metal linguist-language=Metal
+shaders/include/*.h linguist-language=Metal
+
+# Mark vendored upstream CC0 corpus and SVG documentation charts so repo stats reflect Zig + Metal
+kb/upstream/** linguist-vendored
+assets/*.svg linguist-documentation

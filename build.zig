@@ -1,0 +1,166 @@
+const std = @import("std");
+const support = @import("build_support.zig");
+
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+    const strip = b.option(bool, "strip", "Strip debug symbols and local paths") orelse (optimize != .debug);
+
+    // 1. Precompile all 4 Metal 4.0 shader libraries (core + audio + inkling + qwen4)
+    const core_metallib = support.addMetal4Library(b, .{
+        .name = "kiln",
+        .root_shader = b.path("shaders/kiln.metal"),
+        .include_dirs = &.{
+            b.path("core/metal"),
+            b.path("shaders"),
+            b.path("shaders/include"),
+        },
+    });
+
+    const audio_metallib = support.addMetal4Library(b, .{
+        .name = "kiln_audio",
+        .root_shader = b.path("engines/audio/shaders/audiomax.metal"),
+        .include_dirs = &.{
+            b.path("engines/audio/src"),
+            b.path("engines/audio/shaders"),
+        },
+    });
+
+    const inkling_metallib = support.addMetal4Library(b, .{
+        .name = "kiln_inkling",
+        .root_shader = b.path("engines/inkling/shaders/inkling.metal"),
+        .include_dirs = &.{
+            b.path("engines/inkling/src"),
+            b.path("engines/inkling/shaders"),
+        },
+    });
+
+    const qwen4_metallib = support.addMetal4Library(b, .{
+        .name = "kiln_qwen4",
+        .root_shader = b.path("engines/qwen4/shaders/qwen4.metal"),
+        .include_dirs = &.{
+            b.path("engines/qwen4/src"),
+            b.path("engines/qwen4/shaders"),
+        },
+    });
+
+    // 2. C ABI translations
+    const kiln_abi = b.addTranslateC(.{
+        .root_source_file = b.path("core/metal/kiln_abi.h"),
+        .target = target,
+        .optimize = optimize,
+    }).createModule();
+
+    const audio_abi = b.addTranslateC(.{
+        .root_source_file = b.path("engines/audio/src/audiomax_abi.h"),
+        .target = target,
+        .optimize = optimize,
+    }).createModule();
+
+    // 3. Single unified `kiln` executable hosting all engine families
+    const exe_mod = support.createMetalModule(
+        b,
+        target,
+        optimize,
+        strip,
+        b.path("main.zig"),
+        kiln_abi,
+    );
+    exe_mod.addImport("kernel_abi", audio_abi);
+    support.addYue2SamplerCpp(b, exe_mod);
+
+    const exe = b.addExecutable(.{
+        .name = "kiln",
+        .root_module = exe_mod,
+    });
+    exe.step.dependOn(core_metallib.install_step);
+    exe.step.dependOn(audio_metallib.install_step);
+    exe.step.dependOn(inkling_metallib.install_step);
+    exe.step.dependOn(qwen4_metallib.install_step);
+    b.installArtifact(exe);
+
+    const run_step = b.step("run", "Run kiln CLI");
+    const run_cmd = b.addRunArtifact(exe);
+    run_cmd.step.dependOn(b.getInstallStep());
+    run_cmd.addPassthruArgs();
+    run_step.dependOn(&run_cmd.step);
+
+    const bench_hw_step = b.step("bench-hw", "Run live Metal 4.0 NAX hardware roofline probes");
+    const bench_hw_cmd = b.addRunArtifact(exe);
+    bench_hw_cmd.step.dependOn(b.getInstallStep());
+    bench_hw_cmd.addArg("bench-hw");
+    bench_hw_step.dependOn(&bench_hw_cmd.step);
+
+    // 4. Comprehensive Test Suites (`zig build test` runs core + qwen4 + inkling + audio)
+    const all_tests = b.step("test", "Run core and all engine unit + live Metal 4.0 GPU tests");
+
+    // 4a. Core test suite
+    {
+        const core_opts = b.addOptions();
+        core_opts.addOptionPath("metallib", core_metallib.metallib);
+        const mod = support.createMetalModule(b, target, optimize, false, b.path("kiln.zig"), kiln_abi);
+        mod.addOptions("test_options", core_opts);
+        const run_t = b.addRunArtifact(b.addTest(.{ .name = "test-core", .root_module = mod }));
+        run_t.step.dependOn(core_metallib.install_step);
+        run_t.stdio = .inherit;
+        const s = b.step("test-core", "Run kiln core unit and Metal 4.0 NAX tests");
+        s.dependOn(&run_t.step);
+        all_tests.dependOn(s);
+    }
+
+    // 4b. Qwen4 test suite (29 unit + Metal 4.0 NAX kernel parity tests)
+    {
+        const mod = support.createMetalModule(b, target, optimize, false, b.path("engines/qwen4/src/main.zig"), kiln_abi);
+        const run_t = b.addRunArtifact(b.addTest(.{ .name = "test-qwen4", .root_module = mod }));
+        run_t.step.dependOn(qwen4_metallib.install_step);
+        run_t.stdio = .inherit;
+        const s = b.step("test-qwen4", "Run Qwen4-35B-A3B unit and GPU kernel parity tests");
+        s.dependOn(&run_t.step);
+        all_tests.dependOn(s);
+    }
+
+    // 4c. Inkling 2 test suite (15 unit tests)
+    {
+        const mod = support.createMetalModule(b, target, optimize, false, b.path("engines/inkling/src/main.zig"), kiln_abi);
+        const run_t = b.addRunArtifact(b.addTest(.{ .name = "test-inkling", .root_module = mod }));
+        run_t.step.dependOn(inkling_metallib.install_step);
+        run_t.stdio = .inherit;
+        const s = b.step("test-inkling", "Run Inkling 2 Mini unit tests");
+        s.dependOn(&run_t.step);
+        all_tests.dependOn(s);
+    }
+
+    // 4d. Audio test suites (core kernels, LoRA/DoRA, HTTP server, YuE2 foundation & Q8)
+    {
+        const audio_opts = b.addOptions();
+        audio_opts.addOptionPath("metallib", audio_metallib.metallib);
+        const yue2_mod = b.createModule(.{
+            .root_source_file = b.path("engines/audio/src/yue2.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        });
+        yue2_mod.addImport("kernel_abi", audio_abi);
+        support.addYue2SamplerCpp(b, yue2_mod);
+
+        const audio_suites = .{
+            .{ "test-audio-core", "Run Audio NPZ and GPU kernel tests", "engines/audio/src/tests.zig", true, false, false },
+            .{ "test-audio-server", "Run Audio multi-model HTTP and JobRunner tests", "engines/audio/src/server_tests.zig", false, true, false },
+            .{ "test-audio-yue2-q8", "Run YuE2 Q8 split-plane projection tests", "engines/audio/src/yue2/q8_tests.zig", false, false, true },
+        };
+        const audio_step = b.step("test-audio", "Run Audio engine unit, kernel, and server tests");
+        inline for (audio_suites) |suite| {
+            const mod = support.createMetalModule(b, target, optimize, false, b.path(suite[2]), kiln_abi);
+            mod.addImport("kernel_abi", audio_abi);
+            mod.addOptions("test_options", audio_opts);
+            if (suite[3]) mod.linkFramework("Accelerate", .{});
+            if (suite[4]) support.addYue2SamplerCpp(b, mod);
+            if (suite[5]) mod.addImport("yue2", yue2_mod);
+            const run_t = b.addRunArtifact(b.addTest(.{ .name = suite[0], .root_module = mod }));
+            run_t.step.dependOn(audio_metallib.install_step);
+            run_t.stdio = .inherit;
+            audio_step.dependOn(&run_t.step);
+        }
+        all_tests.dependOn(audio_step);
+    }
+}

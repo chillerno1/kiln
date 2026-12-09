@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  hygiene-and-format:
+    name: Hygiene & Zig Format Gate
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Zig 0.17.1
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Check Zig formatting on core & workspace roots
+        run: |
+          zig fmt --check build.zig build_support.zig kiln.zig main.zig core engines/gateway.zig engines/registry.zig
+
+      - name: Verify zero hardcoded local home paths
+        run: |
+          ! git grep -nI -E '(/Users/[a-zA-Z0-9_-]+|/home/[a-zA-Z0-9_-]+)' -- ':!kb/upstream/**' ':!.github/workflows/ci.yml'

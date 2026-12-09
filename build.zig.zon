@@ -1,0 +1,18 @@
+.{
+    .name = .kiln,
+    .version = "0.1.0",
+    .fingerprint = 0xe92737454abf9140,
+    .minimum_zig_version = "0.17.1",
+    .paths = .{
+        "build.zig",
+        "build_support.zig",
+        "build.zig.zon",
+        "kiln.zig",
+        "main.zig",
+        "core",
+        "shaders",
+        "engines",
+        "kb",
+        "LICENSE",
+    },
+}

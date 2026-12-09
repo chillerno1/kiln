@@ -1,0 +1,5 @@
+.zig-cache/
+zig-out/
+*.kiln
+*.weights
+.DS_Store

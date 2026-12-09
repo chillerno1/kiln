@@ -1,0 +1,440 @@
+//! Unified Multi-Model Cutover Gateway (`kiln serve`).
+//! Hosts all configured model families behind a single HTTP/1.1 + SSE port:
+//!   - `Qwen4-35B-A3B` (`engines/qwen4/`: continuous batching, Host-PLE, MTP/DFlash2, PrefixStateCache, SSE reasoning + tools)
+//!   - `inkling-2-mini` (`engines/inkling/`: 1M context, Q4/Q8/BF16 KV, DSpark, SSE reasoning + tools, `/tokenize`)
+//!   - `stable-audio-3-medium`, `stable-audio-3-sm-music`, `yue2-rs-ftw-4.6b` (`engines/audio/`: LoRA/DoRA, async/sync WAV jobs)
+const std = @import("std");
+const qwen4 = @import("qwen4/src/main.zig");
+const ink_engine = @import("inkling/src/engine.zig");
+const ink_server = @import("inkling/src/server.zig");
+const ink_tok = @import("inkling/src/tokenizer.zig");
+const ink_specs = @import("inkling/src/specs.zig");
+const ink_st = @import("inkling/src/safetensors.zig");
+const audio_registry = @import("audio/src/registry.zig");
+const audio_jobs = @import("audio/src/job_runner.zig");
+const audio_server = @import("audio/src/server.zig");
+const audio_api = @import("audio/src/backend.zig");
+const audio_same_l = @import("audio/src/same_l.zig");
+const audio_yue2 = @import("audio/src/yue2_backend.zig");
+
+pub const UnifiedServeConfig = struct {
+    host: []const u8 = "127.0.0.1",
+    port: u16 = 8090,
+    memory_cap_mib: ?u64 = null,
+
+    // Qwen4-35B-A3B options
+    qwen4_model_dir: ?[]const u8 = null,
+    qwen4_draft_dir: ?[]const u8 = null,
+    qwen4_ctx: u32 = 262144,
+    qwen4_max_batch: u16 = 8,
+    qwen4_kv: qwen4.specs.KvCacheMode = .q8,
+    qwen4_spec: qwen4.spec.SpecMode = .off,
+    qwen4_prefix_cache: usize = 16,
+
+    // Inkling 2 Mini options
+    inkling_model_dir: ?[]const u8 = null,
+    inkling_ctx: u32 = 1_048_576,
+    inkling_kv: ink_specs.KvCacheMode = .q4,
+    inkling_draft_depth: ?u32 = null,
+
+    // Audio (SA3 Medium, SA3 Small-Music, YuE2-RS-FTW-4.6B) options
+    audio_models_dir: []const u8 = "",
+    yue2_dir: []const u8 = "",
+    loras_dir: []const u8 = "",
+    codec_precision: audio_same_l.Precision = .mlx_gpu_fixture,
+    yue2_quant: audio_yue2.Quant = .auto,
+};
+
+const Qwen4Bundle = struct {
+    tok: qwen4.tokenizer.Tokenizer,
+    eng: qwen4.engine.Engine,
+    srv: qwen4.server.Server,
+    worker: std.Thread,
+};
+
+const InklingBundle = struct {
+    tok: ink_tok.Tokenizer,
+    eng: ink_engine.Engine,
+    bridge: ink_engine.ServerEngineContext,
+    srv: ink_server.Server,
+    mutex: std.Io.Mutex = .init,
+};
+
+const AudioBundle = struct {
+    registry: audio_registry.ModelRegistry,
+    bundles: audio_registry.Bundles = .{},
+    runner: audio_jobs.JobRunner,
+};
+
+pub fn hasAnyConfiguredModels(cfg: UnifiedServeConfig) bool {
+    return cfg.qwen4_model_dir != null or
+        cfg.inkling_model_dir != null or
+        cfg.audio_models_dir.len > 0 or
+        cfg.yue2_dir.len > 0;
+}
+
+pub fn serveUnified(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    exe_dir: []const u8,
+    cfg: UnifiedServeConfig,
+) !void {
+    // Heap-allocate heavy engine bundles so interior self-pointers remain at stable addresses.
+    var q4_opt: ?*Qwen4Bundle = null;
+    defer if (q4_opt) |q| {
+        q.srv.stopWorker(q.worker);
+        q.srv.deinit();
+        q.eng.deinit();
+        q.tok.deinit();
+        allocator.destroy(q);
+    };
+
+    if (cfg.qwen4_model_dir) |m_dir| {
+        const q = try allocator.create(Qwen4Bundle);
+        errdefer allocator.destroy(q);
+
+        var lib_buf: [4096]u8 = undefined;
+        const lib_path = try qwen4.resolveMetallibPath(&lib_buf);
+        q.tok = try qwen4.tokenizer.Tokenizer.loadFromModelDir(allocator, m_dir);
+        errdefer q.tok.deinit();
+
+        const blk_sz: u32 = @intCast(qwen4.scheduler.kv_block_tokens);
+        const blks_per_seq: u32 = (cfg.qwen4_ctx + blk_sz - 1) / blk_sz;
+        q.eng = try qwen4.engine.Engine.init(allocator, lib_path, m_dir, .{
+            .max_slots = cfg.qwen4_max_batch,
+            .max_seq_len = cfg.qwen4_ctx,
+            .total_kv_blocks = @as(u32, cfg.qwen4_max_batch) * blks_per_seq,
+            .prefill_chunk = 512,
+            .kv_mode = cfg.qwen4_kv,
+            .exec_mode = .flash,
+            .force_rebuild_cache = false,
+        });
+        errdefer q.eng.deinit();
+
+        if (cfg.qwen4_spec == .dflash2) {
+            var draft_buf: [4096]u8 = undefined;
+            const d_dir = try qwen4.resolveDraftModelDir(&draft_buf, cfg.qwen4_draft_dir, m_dir);
+            try q.eng.attachDFlash2(d_dir);
+        } else if (cfg.qwen4_spec == .mtp) {
+            try q.eng.attachMtp(m_dir);
+        }
+
+        q.srv = qwen4.server.Server.init(allocator, .{
+            .host = cfg.host,
+            .port = cfg.port,
+            .model_name = "Qwen4-35B-A3B",
+            .max_batch = cfg.qwen4_max_batch,
+            .spec_mode = cfg.qwen4_spec,
+            .prefix_cache_entries = cfg.qwen4_prefix_cache,
+        }, &q.eng, &q.tok);
+        errdefer q.srv.deinit();
+
+        q.worker = try q.srv.startWorker();
+        q4_opt = q;
+    }
+
+    var ink_opt: ?*InklingBundle = null;
+    defer if (ink_opt) |ink| {
+        ink.srv.deinit();
+        ink.eng.deinit();
+        ink.tok.deinit();
+        allocator.destroy(ink);
+    };
+
+    if (cfg.inkling_model_dir) |m_dir| {
+        const ink = try allocator.create(InklingBundle);
+        errdefer allocator.destroy(ink);
+
+        const tok_path = try ink_st.joinPathZ(allocator, m_dir, "tokenizer.json");
+        defer allocator.free(tok_path);
+        ink.tok = try ink_tok.Tokenizer.initFromFile(allocator, tok_path);
+        errdefer ink.tok.deinit();
+
+        ink.eng = try ink_engine.Engine.init(allocator, m_dir, .{
+            .max_context = cfg.inkling_ctx,
+            .kv_mode = cfg.inkling_kv,
+            .load_dspark = (cfg.inkling_draft_depth == null or cfg.inkling_draft_depth.? > 0),
+            .fixed_draft_depth = cfg.inkling_draft_depth,
+        });
+        errdefer ink.eng.deinit();
+
+        ink.bridge = .{
+            .engine = &ink.eng,
+            .tok = &ink.tok,
+        };
+        ink.mutex = .init;
+        ink.srv = ink_server.Server.init(
+            allocator,
+            .{ .host = cfg.host, .port = cfg.port, .model_id = "inkling-2-mini" },
+            &ink.bridge,
+            ink_engine.ServerEngineContext.generateCallback,
+            &ink.tok,
+        );
+        ink_opt = ink;
+    }
+
+    var audio_opt: ?*AudioBundle = null;
+    var audio_metallib_z: ?[:0]u8 = null;
+    defer {
+        if (audio_opt) |ab| {
+            ab.runner.deinit();
+            allocator.destroy(ab);
+        }
+        if (audio_metallib_z) |p| allocator.free(p);
+    }
+
+    if (cfg.audio_models_dir.len > 0 or cfg.yue2_dir.len > 0) {
+        const mlib = try std.fs.path.joinZ(allocator, &.{ exe_dir, "kiln_audio.metallib" });
+        audio_metallib_z = mlib;
+
+        const ab = try allocator.create(AudioBundle);
+        errdefer allocator.destroy(ab);
+        ab.registry = .{ .loras_dir = cfg.loras_dir };
+        ab.bundles = .{};
+        try ab.bundles.discover(&ab.registry, allocator, io, .{
+            .models_dir = cfg.audio_models_dir,
+            .yue2_dir = cfg.yue2_dir,
+            .yue2_quant = cfg.yue2_quant,
+            .precision = cfg.codec_precision,
+        });
+        ab.runner = .{
+            .allocator = allocator,
+            .io = io,
+            .registry = &ab.registry,
+            .metallib = mlib,
+            .config = .{
+                .memory_cap = if (cfg.memory_cap_mib) |mib| mib << 20 else null,
+            },
+        };
+        try ab.runner.start();
+        audio_opt = ab;
+    }
+
+    const address = try std.Io.net.IpAddress.parse(cfg.host, cfg.port);
+    var listener = try address.listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+
+    std.debug.print(
+        "kiln unified gateway listening on {f} (qwen4={any}, inkling={any}, audio={any})\n",
+        .{ listener.socket.address, q4_opt != null, ink_opt != null, audio_opt != null },
+    );
+
+    const RouterCtx = struct {
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        q4: ?*Qwen4Bundle,
+        ink: ?*InklingBundle,
+        audio: ?*AudioBundle,
+    };
+    var rctx: RouterCtx = .{
+        .allocator = allocator,
+        .io = io,
+        .q4 = q4_opt,
+        .ink = ink_opt,
+        .audio = audio_opt,
+    };
+
+    while (true) {
+        const stream = listener.accept(io) catch |err| switch (err) {
+            error.ConnectionAborted => continue,
+            else => return err,
+        };
+        const t = std.Thread.spawn(.{}, handleGatewayStream, .{ &rctx, stream }) catch {
+            stream.close(io);
+            continue;
+        };
+        t.detach();
+    }
+}
+
+fn handleGatewayStream(rctx: anytype, stream: std.Io.net.Stream) void {
+    defer stream.close(rctx.io);
+    const fd = stream.socket.handle;
+
+    var arena = std.heap.ArenaAllocator.init(rctx.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    // Read full HTTP/1.1 request (head + Content-Length body)
+    var raw: std.ArrayList(u8) = .empty;
+    var tmp: [16384]u8 = undefined;
+    var header_end: ?usize = null;
+    var content_len: usize = 0;
+
+    while (true) {
+        const n = std.c.recv(fd, &tmp, tmp.len, 0);
+        if (n <= 0) return;
+        raw.appendSlice(alloc, tmp[0..@intCast(n)]) catch return;
+        if (raw.items.len > (96 << 20)) return;
+        if (header_end == null) {
+            if (std.mem.indexOf(u8, raw.items, "\r\n\r\n")) |pos| {
+                header_end = pos + 4;
+                content_len = parseContentLength(raw.items[0..pos]);
+            }
+        }
+        if (header_end) |he| {
+            if (raw.items.len >= he + content_len) break;
+        }
+    }
+
+    const he = header_end orelse return;
+    const head = raw.items[0 .. he - 4];
+    const body = raw.items[he .. he + content_len];
+
+    const line_end = std.mem.indexOf(u8, head, "\r\n") orelse head.len;
+    var parts = std.mem.tokenizeScalar(u8, head[0..line_end], ' ');
+    const method = parts.next() orelse return;
+    const full_target = parts.next() orelse return;
+    const path = if (std.mem.indexOfScalar(u8, full_target, '?')) |q| full_target[0..q] else full_target;
+
+    // 1. Unified `/health`, `/v1/status`, `/v1/models`
+    if (std.mem.eql(u8, method, "GET") and std.mem.eql(u8, path, "/health")) {
+        writeSimpleJson(fd, 200, "OK", "{\"status\":\"ok\",\"engine\":\"kiln\",\"version\":\"0.1.0\"}\n");
+        return;
+    }
+
+    if (std.mem.eql(u8, method, "GET") and std.mem.eql(u8, path, "/v1/models")) {
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        writeUnifiedModels(rctx, &out.writer) catch return;
+        writeJsonBytes(fd, alloc, 200, "OK", out.written());
+        return;
+    }
+
+    if (std.mem.eql(u8, method, "GET") and std.mem.eql(u8, path, "/v1/status")) {
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        std.json.Stringify.value(.{
+            .engine = "kiln",
+            .qwen4_loaded = rctx.q4 != null,
+            .inkling_loaded = rctx.ink != null,
+            .audio_loaded = rctx.audio != null,
+        }, .{}, &out.writer) catch return;
+        out.writer.writeByte('\n') catch return;
+        writeJsonBytes(fd, alloc, 200, "OK", out.written());
+        return;
+    }
+
+    // 2. Audio endpoints (`/v1/loras`, `/v1/audio/*`, `/v1/jobs`)
+    if (std.mem.eql(u8, path, "/v1/loras") or
+        std.mem.startsWith(u8, path, "/v1/audio/") or
+        std.mem.eql(u8, path, "/v1/jobs"))
+    {
+        const ab = rctx.audio orelse {
+            writeSimpleJson(fd, 404, "Not Found", "{\"error\":\"AudioEngineNotConfigured\"}\n");
+            return;
+        };
+        var fixed_in = std.Io.Reader.fixed(raw.items[0 .. he + content_len]);
+        var out_buf: [4096]u8 = undefined;
+        var sock_out = stream.writer(rctx.io, &out_buf);
+        var http = std.http.Server.init(&fixed_in, &sock_out.interface);
+        var req = http.receiveHead() catch return;
+        audio_server.route(&ab.runner, &req) catch {};
+        return;
+    }
+
+    // 3. OpenAI LLM & Tokenizer endpoints (`/v1/chat/completions`, `/v1/completions`, `/tokenize`, `/v1/token/encode`)
+    const model_hint = extractModelField(alloc, body);
+    const wants_inkling = if (model_hint) |m|
+        @import("../core/harness/kb.zig").containsIgnoreCase(m, "inkling")
+    else
+        (rctx.q4 == null and rctx.ink != null);
+
+    if (std.mem.eql(u8, path, "/tokenize") or std.mem.eql(u8, path, "/v1/token/encode")) {
+        if (rctx.ink) |ink| {
+            ink.mutex.lockUncancelable(rctx.io);
+            defer ink.mutex.unlock(rctx.io);
+            ink.srv.dispatchPreRead(fd, method, full_target, body) catch {};
+            return;
+        }
+    }
+
+    if (wants_inkling) {
+        if (rctx.ink) |ink| {
+            ink.mutex.lockUncancelable(rctx.io);
+            defer ink.mutex.unlock(rctx.io);
+            ink.srv.dispatchPreRead(fd, method, full_target, body) catch {};
+            return;
+        }
+    }
+
+    if (rctx.q4) |q4| {
+        q4.srv.dispatchPreRead(fd, method, path, body) catch {};
+        return;
+    }
+    if (rctx.ink) |ink| {
+        ink.mutex.lockUncancelable(rctx.io);
+        defer ink.mutex.unlock(rctx.io);
+        ink.srv.dispatchPreRead(fd, method, full_target, body) catch {};
+        return;
+    }
+
+    writeSimpleJson(fd, 404, "Not Found", "{\"error\":\"UnknownRouteOrUnconfiguredModel\"}\n");
+}
+
+fn writeUnifiedModels(rctx: anytype, w: *std.Io.Writer) !void {
+    const ModelItem = struct {
+        id: []const u8,
+        object: []const u8 = "model",
+        modality: []const u8,
+        available: bool = true,
+    };
+    var items: [24]ModelItem = undefined;
+    var n: usize = 0;
+
+    if (rctx.q4 != null) {
+        items[n] = .{ .id = "Qwen4-35B-A3B", .modality = "text" };
+        n += 1;
+    }
+    if (rctx.ink != null) {
+        items[n] = .{ .id = "inkling-2-mini", .modality = "text" };
+        n += 1;
+    }
+    if (rctx.audio) |ab| {
+        var descs: [audio_registry.max_models]audio_api.ModelDescriptor = undefined;
+        for (ab.runner.describeModels(&descs)) |d| {
+            items[n] = .{
+                .id = d.id,
+                .modality = @tagName(d.family),
+                .available = d.available,
+            };
+            n += 1;
+        }
+    }
+    try std.json.Stringify.value(.{ .object = "list", .data = items[0..n] }, .{}, w);
+    try w.writeByte('\n');
+}
+
+fn extractModelField(alloc: std.mem.Allocator, body: []const u8) ?[]const u8 {
+    if (body.len == 0) return null;
+    const Probe = struct { model: ?[]const u8 = null };
+    const p = std.json.parseFromSliceLeaky(Probe, alloc, body, .{ .ignore_unknown_fields = true }) catch return null;
+    return p.model;
+}
+
+fn parseContentLength(headers: []const u8) usize {
+    var lines = std.mem.splitSequence(u8, headers, "\r\n");
+    _ = lines.next();
+    while (lines.next()) |line| {
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        const name = std.mem.trim(u8, line[0..colon], " \t");
+        if (std.ascii.eqlIgnoreCase(name, "Content-Length")) {
+            const val = std.mem.trim(u8, line[colon + 1 ..], " \t");
+            return std.fmt.parseInt(usize, val, 10) catch 0;
+        }
+    }
+    return 0;
+}
+
+fn writeSimpleJson(fd: std.c.fd_t, code: u16, status_text: []const u8, body: []const u8) void {
+    var hdr_buf: [256]u8 = undefined;
+    const hdr = std.fmt.bufPrint(
+        &hdr_buf,
+        "HTTP/1.1 {d} {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
+        .{ code, status_text, body.len },
+    ) catch return;
+    _ = std.c.write(fd, hdr.ptr, hdr.len);
+    _ = std.c.write(fd, body.ptr, body.len);
+}
+
+fn writeJsonBytes(fd: std.c.fd_t, _: std.mem.Allocator, code: u16, status_text: []const u8, body: []const u8) void {
+    writeSimpleJson(fd, code, status_text, body);
+}

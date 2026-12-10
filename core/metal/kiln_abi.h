@@ -27,6 +27,13 @@ typedef struct {
 
 typedef struct {
     unsigned int rows;
+    unsigned int K;
+    unsigned int group_size;
+    unsigned int _pad0;
+} KilnI8QuantParams;
+
+typedef struct {
+    unsigned int rows;
     unsigned int dim;
     float eps;
     unsigned int flags;

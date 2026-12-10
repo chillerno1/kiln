@@ -2726,3 +2726,859 @@ test "GPU vs GPU parity: Q8 and Q4 paged QSA KV compression vs BF16 (append + pa
         }
     }
 }
+
+test "GPU vs CPU oracle: Hybrid INT8 NAX QMM (q4_act_quant_i8_gs64 + q4_qmm_i8_nax_64/128) across Q8(64/128), Q6(64), Q4(64)" {
+    const alloc = std.testing.allocator;
+    const ctx = try openTestMetal();
+    defer c.q4_metal_free(ctx);
+
+    const k_qact = c.q4_metal_get_kernel(ctx, "q4_act_quant_i8_gs64");
+    const k_i8_64 = c.q4_metal_get_kernel(ctx, "q4_qmm_i8_nax_64");
+    const k_i8_128 = c.q4_metal_get_kernel(ctx, "q4_qmm_i8_nax_128");
+    try std.testing.expect(k_qact >= 0 and k_i8_64 >= 0 and k_i8_128 >= 0);
+
+    const M: usize = 73; // exercises BM=64 full tile + ragged 9-row tail tile
+    const N: usize = 134; // exercises BN=64/128 full tile + ragged 6-col tail tile
+    const K: usize = 256;
+
+    const modes = [_]struct { mode: u32, gs: usize, bits: usize }{
+        .{ .mode = 2, .gs = 64, .bits = 8 },
+        .{ .mode = 3, .gs = 128, .bits = 8 },
+        .{ .mode = 4, .gs = 64, .bits = 6 },
+        .{ .mode = 5, .gs = 64, .bits = 4 },
+    };
+
+    const x_buf = c.q4_metal_alloc_shared(ctx, M * K * 2) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(x_buf);
+    const xq_buf = c.q4_metal_alloc_shared(ctx, M * K) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(xq_buf);
+    const xstat_buf = c.q4_metal_alloc_shared(ctx, M * (K / 64) * 8) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(xstat_buf);
+    const y64_buf = c.q4_metal_alloc_shared(ctx, M * N * 2) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(y64_buf);
+    const y128_buf = c.q4_metal_alloc_shared(ctx, M * N * 2) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(y128_buf);
+
+    const xp: [*]u16 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(x_buf).?));
+    for (0..M * K) |i| xp[i] = f32ToBf16(deterministicVal(i + 41) * 1.1);
+
+    const px = c.Q4XsumParams{ .rows = @intCast(M), .K = @intCast(K) };
+    c.q4_metal_begin(ctx, 0);
+    c.q4_metal_set_buf(ctx, x_buf, 0, 0);
+    c.q4_metal_set_buf(ctx, xq_buf, 0, 1);
+    c.q4_metal_set_buf(ctx, xstat_buf, 0, 2);
+    c.q4_metal_set_bytes(ctx, &px, @sizeOf(c.Q4XsumParams), 3);
+    c.q4_metal_dispatch_threadgroups(ctx, k_qact, @intCast(K / 64), @intCast((M + 3) / 4), 1, 128, 1, 1);
+    _ = c.q4_metal_commit_wait(ctx);
+
+    const xqp: [*]const i8 = @ptrCast(c.q4_metal_buf_ptr(xq_buf).?);
+    const xstp: [*]const [2]f32 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(xstat_buf).?));
+
+    for (modes) |mc| {
+        const w_ref = try alloc.alloc(f32, N * K);
+        defer alloc.free(w_ref);
+        const n_groups = K / mc.gs;
+        const w_bytes: usize = switch (mc.bits) {
+            8 => N * K,
+            6 => N * ((K * 3) / 4),
+            4 => N * (K / 2),
+            else => unreachable,
+        };
+        const w_buf = c.q4_metal_alloc_shared(ctx, w_bytes) orelse return error.AllocFailed;
+        defer c.q4_metal_buf_free(w_buf);
+        const sc_buf = c.q4_metal_alloc_shared(ctx, N * n_groups * 2) orelse return error.AllocFailed;
+        defer c.q4_metal_buf_free(sc_buf);
+        const bi_buf = c.q4_metal_alloc_shared(ctx, N * n_groups * 2) orelse return error.AllocFailed;
+        defer c.q4_metal_buf_free(bi_buf);
+
+        const w_raw: [*]u8 = @ptrCast(c.q4_metal_buf_ptr(w_buf).?);
+        @memset(w_raw[0..w_bytes], 0);
+        const sc_ptr: [*]u16 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(sc_buf).?));
+        const bi_ptr: [*]u16 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(bi_buf).?));
+
+        const max_q: u32 = (@as(u32, 1) << @intCast(mc.bits)) - 1;
+        for (0..N) |n| {
+            for (0..n_groups) |g| {
+                const sc_h = f32ToBf16(0.015 + 0.01 * @abs(deterministicVal(n * 29 + g)));
+                const bi_h = f32ToBf16(-0.25 * @as(f32, @floatFromInt(max_q)) * 0.01 + 0.04 * deterministicVal(n * 11 + g));
+                sc_ptr[n * n_groups + g] = sc_h;
+                bi_ptr[n * n_groups + g] = bi_h;
+                const sc = bf16ToF32(sc_h);
+                const bi = bf16ToF32(bi_h);
+                for (0..mc.gs) |j| {
+                    const k = g * mc.gs + j;
+                    const q: u32 = @intCast((n * 17 + k * 5 + mc.bits) % (max_q + 1));
+                    w_ref[n * K + k] = @as(f32, @floatFromInt(q)) * sc + bi;
+                    if (mc.bits == 8) {
+                        w_raw[n * K + k] = @intCast(q);
+                    } else if (mc.bits == 4) {
+                        const bidx = n * (K / 2) + (k / 2);
+                        if ((k & 1) == 0) w_raw[bidx] |= @intCast(q & 0xF) else w_raw[bidx] |= @intCast((q & 0xF) << 4);
+                    } else {
+                        const bit_pos = (n * K + k) * 6;
+                        const byte_idx = bit_pos / 8;
+                        const bit_off: u3 = @intCast(bit_pos % 8);
+                        const shifted: u16 = @as(u16, @intCast(q & 0x3F)) << bit_off;
+                        w_raw[byte_idx] |= @intCast(shifted & 0xFF);
+                        if (bit_off > 2) w_raw[byte_idx + 1] |= @intCast((shifted >> 8) & 0xFF);
+                    }
+                }
+            }
+        }
+
+        const pq = c.Q4QmmParams{
+            .M = @intCast(M),
+            .N = @intCast(N),
+            .K = @intCast(K),
+            .mode = mc.mode,
+            .group_size = @intCast(mc.gs),
+        };
+        c.q4_metal_begin(ctx, 0);
+        c.q4_metal_set_buf(ctx, xq_buf, 0, 0);
+        c.q4_metal_set_buf(ctx, w_buf, 0, 1);
+        c.q4_metal_set_buf(ctx, sc_buf, 0, 2);
+        c.q4_metal_set_buf(ctx, bi_buf, 0, 3);
+        c.q4_metal_set_buf(ctx, y64_buf, 0, 4);
+        c.q4_metal_set_bytes(ctx, &pq, @sizeOf(c.Q4QmmParams), 5);
+        c.q4_metal_set_buf(ctx, xstat_buf, 0, 6);
+        c.q4_metal_dispatch_threadgroups(ctx, k_i8_64, @intCast((N + 63) / 64), @intCast((M + 63) / 64), 1, 128, 1, 1);
+
+        c.q4_metal_set_buf(ctx, xq_buf, 0, 0);
+        c.q4_metal_set_buf(ctx, w_buf, 0, 1);
+        c.q4_metal_set_buf(ctx, sc_buf, 0, 2);
+        c.q4_metal_set_buf(ctx, bi_buf, 0, 3);
+        c.q4_metal_set_buf(ctx, y128_buf, 0, 4);
+        c.q4_metal_set_bytes(ctx, &pq, @sizeOf(c.Q4QmmParams), 5);
+        c.q4_metal_set_buf(ctx, xstat_buf, 0, 6);
+        c.q4_metal_dispatch_threadgroups(ctx, k_i8_128, @intCast((N + 127) / 128), @intCast((M + 63) / 64), 1, 256, 1, 1);
+        _ = c.q4_metal_commit_wait(ctx);
+
+        const y64: [*]const u16 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(y64_buf).?));
+        const y128: [*]const u16 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(y128_buf).?));
+        var dot_ab: f64 = 0;
+        var norm_a: f64 = 0;
+        var norm_b: f64 = 0;
+        for (0..M) |m| {
+            for (0..N) |n| {
+                // Exact quantized x_hat dot w_ref oracle
+                var q_oracle: f32 = 0;
+                var f_oracle: f32 = 0;
+                for (0..K) |k| {
+                    const x_sc = xstp[m * (K / 64) + (k / 64)][0];
+                    const x_hat = @as(f32, @floatFromInt(xqp[m * K + k])) * x_sc;
+                    q_oracle += x_hat * w_ref[n * K + k];
+                    f_oracle += bf16ToF32(xp[m * K + k]) * w_ref[n * K + k];
+                }
+                const g64 = bf16ToF32(y64[m * N + n]);
+                try std.testing.expectEqual(y64[m * N + n], y128[m * N + n]);
+                try std.testing.expectApproxEqAbs(bf16ToF32(f32ToBf16(q_oracle)), g64, 0.05);
+                dot_ab += @as(f64, g64) * @as(f64, f_oracle);
+                norm_a += @as(f64, g64) * @as(f64, g64);
+                norm_b += @as(f64, f_oracle) * @as(f64, f_oracle);
+            }
+        }
+        const cos = dot_ab / (@sqrt(norm_a) * @sqrt(norm_b));
+        try std.testing.expect(cos > 0.9998);
+    }
+}
+
+test "GPU parity: q4_qsa_attn_nax_prefill_qkv (Q8 & Q4 KV) and q4_qsa_attn_gqa8_single match paged oracle" {
+    const ctx = try openTestMetal();
+    defer c.q4_metal_free(ctx);
+
+    const k_prep = c.q4_metal_get_kernel(ctx, "q4_qsa_qk_rope_append");
+    const k_paged = c.q4_metal_get_kernel(ctx, "q4_qsa_attn_paged");
+    const k_nax_qkv = c.q4_metal_get_kernel(ctx, "q4_qsa_attn_nax_prefill_qkv");
+    const k_gqa_single = c.q4_metal_get_kernel(ctx, "q4_qsa_attn_gqa8_single");
+    try std.testing.expect(k_prep >= 0 and k_paged >= 0 and k_nax_qkv >= 0 and k_gqa_single >= 0);
+
+    const T: u32 = 37; // non-multiple of 16 & 32 across 3 non-identity pages
+    const H: u32 = 16;
+    const KVH: u32 = 2;
+    const D: u32 = 256;
+    const blk_toks: u32 = 16;
+    const num_blks: u32 = 4;
+
+    const qproj_b = c.q4_metal_alloc_shared(ctx, T * H * 2 * D * 2) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(qproj_b);
+    const kproj_b = c.q4_metal_alloc_shared(ctx, T * KVH * D * 2) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(kproj_b);
+    const vproj_b = c.q4_metal_alloc_shared(ctx, T * KVH * D * 2) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(vproj_b);
+    const qn_b = c.q4_metal_alloc_shared(ctx, D * 2) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(qn_b);
+    const kn_b = c.q4_metal_alloc_shared(ctx, D * 2) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(kn_b);
+    const q_b = c.q4_metal_alloc_shared(ctx, T * H * D * 2) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(q_b);
+    const g_b = c.q4_metal_alloc_shared(ctx, T * H * D * 2) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(g_b);
+    const sl_b = c.q4_metal_alloc_shared(ctx, T * 4) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(sl_b);
+    const pos_b = c.q4_metal_alloc_shared(ctx, T * 4) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(pos_b);
+    const btbl_b = c.q4_metal_alloc_shared(ctx, num_blks * 4) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(btbl_b);
+    const sel_b = c.q4_metal_alloc_shared(ctx, T * 4) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(sel_b);
+    const out_paged = c.q4_metal_alloc_shared(ctx, T * H * D * 2) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(out_paged);
+    const out_nax = c.q4_metal_alloc_shared(ctx, T * H * D * 2) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(out_nax);
+    const out_single = c.q4_metal_alloc_shared(ctx, T * H * D * 2) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(out_single);
+
+    const qpp: [*]u16 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(qproj_b).?));
+    const kpp: [*]u16 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(kproj_b).?));
+    const vpp: [*]u16 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(vproj_b).?));
+    const qnp: [*]u16 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(qn_b).?));
+    const knp: [*]u16 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(kn_b).?));
+    const slp: [*]u32 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(sl_b).?));
+    const posp: [*]u32 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(pos_b).?));
+    const btp: [*]u32 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(btbl_b).?));
+    for (0..T * H * 2 * D) |i| qpp[i] = f32ToBf16(deterministicVal(i + 13) * 0.7);
+    for (0..T * KVH * D) |i| {
+        kpp[i] = f32ToBf16(deterministicVal(i + 113) * 0.8);
+        vpp[i] = f32ToBf16(deterministicVal(i + 713) * 0.9);
+    }
+    for (0..D) |d| {
+        qnp[d] = f32ToBf16(1.0 + 0.1 * deterministicVal(d + 5));
+        knp[d] = f32ToBf16(1.0 + 0.1 * deterministicVal(d + 23));
+    }
+    for (0..T) |t| {
+        slp[t] = 0;
+        posp[t] = @intCast(t);
+    }
+    btp[0] = 3;
+    btp[1] = 1;
+    btp[2] = 0;
+    btp[3] = 2;
+
+    for ([_]struct { mode: u32, slot_bytes: usize }{
+        .{ .mode = 1, .slot_bytes = 272 },
+        .{ .mode = 2, .slot_bytes = 160 },
+    }) |mc| {
+        const pool_bytes = @as(usize, num_blks) * KVH * blk_toks * mc.slot_bytes;
+        const kp_b = c.q4_metal_alloc_shared(ctx, pool_bytes) orelse return error.AllocFailed;
+        defer c.q4_metal_buf_free(kp_b);
+        const vp_b = c.q4_metal_alloc_shared(ctx, pool_bytes) orelse return error.AllocFailed;
+        defer c.q4_metal_buf_free(vp_b);
+
+        const p_prep = c.Q4QsaPrepParams{
+            .n_tokens = T,
+            .n_heads = H,
+            .n_kv_heads = KVH,
+            .head_dim = D,
+            .rotary_dim = 64,
+            .kv_block_tokens = blk_toks,
+            .max_blocks_per_seq = num_blks,
+            .rope_theta = 10_000_000.0,
+            .eps = 1e-6,
+            .kv_mode = mc.mode,
+        };
+        const p_attn = c.Q4QsaAttnParams{
+            .n_tokens = T,
+            .n_heads = H,
+            .n_kv_heads = KVH,
+            .head_dim = D,
+            .kv_block_tokens = blk_toks,
+            .max_blocks_per_seq = num_blks,
+            .compress_ratio = 4,
+            .max_sel_blocks = 513,
+            .token_budget = 2048,
+            .scale = 1.0 / 16.0,
+            .kv_mode = mc.mode,
+            .flags = 2,
+        };
+        var p_off = p_attn;
+        p_off.flags = 2 | (16 << 16); // row_offset = 16
+
+        c.q4_metal_begin(ctx, 0);
+        c.q4_metal_set_buf(ctx, qproj_b, 0, 0);
+        c.q4_metal_set_buf(ctx, kproj_b, 0, 1);
+        c.q4_metal_set_buf(ctx, vproj_b, 0, 2);
+        c.q4_metal_set_buf(ctx, qn_b, 0, 3);
+        c.q4_metal_set_buf(ctx, kn_b, 0, 4);
+        c.q4_metal_set_buf(ctx, q_b, 0, 5);
+        c.q4_metal_set_buf(ctx, g_b, 0, 6);
+        c.q4_metal_set_buf(ctx, kp_b, 0, 7);
+        c.q4_metal_set_buf(ctx, vp_b, 0, 8);
+        c.q4_metal_set_buf(ctx, sl_b, 0, 9);
+        c.q4_metal_set_buf(ctx, pos_b, 0, 10);
+        c.q4_metal_set_buf(ctx, btbl_b, 0, 11);
+        c.q4_metal_set_bytes(ctx, &p_prep, @sizeOf(c.Q4QsaPrepParams), 12);
+        c.q4_metal_dispatch_threadgroups(ctx, k_prep, H + KVH, T, 1, 32, 1, 1);
+
+        c.q4_metal_set_buf(ctx, q_b, 0, 0);
+        c.q4_metal_set_buf(ctx, g_b, 0, 1);
+        c.q4_metal_set_buf(ctx, kp_b, 0, 2);
+        c.q4_metal_set_buf(ctx, vp_b, 0, 3);
+        c.q4_metal_set_buf(ctx, sl_b, 0, 4);
+        c.q4_metal_set_buf(ctx, pos_b, 0, 5);
+        c.q4_metal_set_buf(ctx, btbl_b, 0, 6);
+        c.q4_metal_set_buf(ctx, sel_b, 0, 7);
+        c.q4_metal_set_buf(ctx, sel_b, 0, 8);
+        c.q4_metal_set_buf(ctx, out_paged, 0, 9);
+        c.q4_metal_set_bytes(ctx, &p_attn, @sizeOf(c.Q4QsaAttnParams), 10);
+        c.q4_metal_dispatch_threadgroups(ctx, k_paged, H, T, 1, 128, 1, 1);
+
+        c.q4_metal_set_buf(ctx, q_b, 0, 0);
+        c.q4_metal_set_buf(ctx, g_b, 0, 1);
+        c.q4_metal_set_buf(ctx, kp_b, 0, 2);
+        c.q4_metal_set_buf(ctx, vp_b, 0, 3);
+        c.q4_metal_set_buf(ctx, sl_b, 0, 4);
+        c.q4_metal_set_buf(ctx, pos_b, 0, 5);
+        c.q4_metal_set_buf(ctx, btbl_b, 0, 6);
+        c.q4_metal_set_buf(ctx, out_nax, 0, 7);
+        c.q4_metal_set_bytes(ctx, &p_attn, @sizeOf(c.Q4QsaAttnParams), 8);
+        c.q4_metal_dispatch_threadgroups(ctx, k_nax_qkv, H, (T + 15) / 16, 1, 128, 1, 1);
+
+        // Test gqa8_single split at row_offset = 16 (`16..36`)
+        c.q4_metal_set_buf(ctx, q_b, 0, 0);
+        c.q4_metal_set_buf(ctx, g_b, 0, 1);
+        c.q4_metal_set_buf(ctx, kp_b, 0, 2);
+        c.q4_metal_set_buf(ctx, vp_b, 0, 3);
+        c.q4_metal_set_buf(ctx, sl_b, 0, 4);
+        c.q4_metal_set_buf(ctx, pos_b, 0, 5);
+        c.q4_metal_set_buf(ctx, btbl_b, 0, 6);
+        c.q4_metal_set_buf(ctx, sel_b, 0, 7);
+        c.q4_metal_set_buf(ctx, sel_b, 0, 8);
+        c.q4_metal_set_buf(ctx, out_single, 0, 9);
+        c.q4_metal_set_bytes(ctx, &p_off, @sizeOf(c.Q4QsaAttnParams), 10);
+        c.q4_metal_dispatch_threadgroups(ctx, k_gqa_single, KVH, T - 16, 1, 128, 1, 1);
+        _ = c.q4_metal_commit_wait(ctx);
+
+        const op: [*]const u16 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(out_paged).?));
+        const on: [*]const u16 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(out_nax).?));
+        const os: [*]const u16 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(out_single).?));
+        var max_nax_err: f32 = 0;
+        for (0..T * H * D) |i| {
+            const e = @abs(bf16ToF32(on[i]) - bf16ToF32(op[i]));
+            if (e > max_nax_err) max_nax_err = e;
+        }
+        try std.testing.expect(max_nax_err < 0.02);
+
+        var max_single_err: f32 = 0;
+        for (16 * H * D..T * H * D) |i| {
+            const e = @abs(bf16ToF32(os[i]) - bf16ToF32(op[i]));
+            if (e > max_single_err) max_single_err = e;
+        }
+        try std.testing.expect(max_single_err < 0.01);
+    }
+}
+
+test "GPU parity: Hybrid W4A8 INT8 NAX MoE (q4_moe_gather_xq_i8 + w13_i8_nax + w2_i8_nax) matches BF16 NAX MoE" {
+    const ctx = try openTestMetal();
+    defer c.q4_metal_free(ctx);
+
+    const k_sort = c.q4_metal_get_kernel(ctx, "q4_moe_build_tiles");
+    const k_xsum = c.q4_metal_get_kernel(ctx, "q4_xsum_gs64");
+    const k_g_bf = c.q4_metal_get_kernel(ctx, "q4_moe_gather_x");
+    const k_w13_bf = c.q4_metal_get_kernel(ctx, "q4_moe_w13_nax");
+    const k_w2_bf = c.q4_metal_get_kernel(ctx, "q4_moe_w2_nax");
+    const k_qact = c.q4_metal_get_kernel(ctx, "q4_act_quant_i8_gs64");
+    const k_g_i8 = c.q4_metal_get_kernel(ctx, "q4_moe_gather_xq_i8");
+    const k_w13_i8 = c.q4_metal_get_kernel(ctx, "q4_moe_w13_i8_nax");
+    const k_w2_i8 = c.q4_metal_get_kernel(ctx, "q4_moe_w2_i8_nax");
+    const k_sum = c.q4_metal_get_kernel(ctx, "q4_moe_sum_k");
+    try std.testing.expect(k_sort >= 0 and k_qact >= 0 and k_g_i8 >= 0 and k_w13_i8 >= 0 and k_w2_i8 >= 0);
+
+    // 45 rows x top_k=8 = 360 assignments across E=4 experts -> exercises BOTH heavy (>32) and light (<=32) tiles!
+    const M: u32 = 45;
+    const H: u32 = 256;
+    const I: u32 = 128;
+    const E: u32 = 4;
+    const TOPK: u32 = 4;
+    const ASSIGN: usize = M * TOPK;
+    const MAX_TILES: u32 = E + 16;
+
+    const x_b = c.q4_metal_alloc_shared(ctx, M * H * 2) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(x_b);
+    const idx_b = c.q4_metal_alloc_shared(ctx, ASSIGN * 4) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(idx_b);
+    const tw_b = c.q4_metal_alloc_shared(ctx, ASSIGN * 4) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(tw_b);
+    const srk_b = c.q4_metal_alloc_shared(ctx, ASSIGN * 4) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(srk_b);
+    const tiles_b = c.q4_metal_alloc_shared(ctx, MAX_TILES * @sizeOf(c.Q4MoeTileDesc)) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(tiles_b);
+    const tcnt_b = c.q4_metal_alloc_shared(ctx, 16) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(tcnt_b);
+
+    const w13_w = c.q4_metal_alloc_shared(ctx, E * (2 * I) * (H / 2)) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(w13_w);
+    const w13_sc = c.q4_metal_alloc_shared(ctx, E * (2 * I) * (H / 64) * 2) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(w13_sc);
+    const w13_bi = c.q4_metal_alloc_shared(ctx, E * (2 * I) * (H / 64) * 2) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(w13_bi);
+    const w2_w = c.q4_metal_alloc_shared(ctx, E * H * (I / 2)) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(w2_w);
+    const w2_sc = c.q4_metal_alloc_shared(ctx, E * H * (I / 64) * 2) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(w2_sc);
+    const w2_bi = c.q4_metal_alloc_shared(ctx, E * H * (I / 64) * 2) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(w2_bi);
+
+    const xp: [*]u16 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(x_b).?));
+    for (0..M * H) |i| xp[i] = f32ToBf16(deterministicVal(i + 71));
+    const ip: [*]u32 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(idx_b).?));
+    const wp: [*]f32 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(tw_b).?));
+    for (0..M) |r| {
+        // Skew expert 0 heavily (> 32 assignments -> heavy bucket!) and expert 3 lightly (<= 32 -> light bucket!)
+        ip[r * 4 + 0] = 0;
+        ip[r * 4 + 1] = 1;
+        ip[r * 4 + 2] = 2;
+        ip[r * 4 + 3] = if (r < 19) 3 else 0;
+        for (0..4) |k| wp[r * 4 + k] = 0.25;
+    }
+
+    const w13_raw: [*]u8 = @ptrCast(c.q4_metal_buf_ptr(w13_w).?);
+    for (0..E * (2 * I) * (H / 2)) |i| w13_raw[i] = @intCast((i * 29 + 7) & 0xFF);
+    const w13_scp: [*]u16 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(w13_sc).?));
+    const w13_bip: [*]u16 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(w13_bi).?));
+    for (0..E * (2 * I) * (H / 64)) |i| {
+        w13_scp[i] = f32ToBf16(0.03 + 0.01 * @abs(deterministicVal(i + 1)));
+        w13_bip[i] = f32ToBf16(-0.22 + 0.03 * deterministicVal(i + 9));
+    }
+    const w2_raw: [*]u8 = @ptrCast(c.q4_metal_buf_ptr(w2_w).?);
+    for (0..E * H * (I / 2)) |i| w2_raw[i] = @intCast((i * 17 + 3) & 0xFF);
+    const w2_scp: [*]u16 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(w2_sc).?));
+    const w2_bip: [*]u16 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(w2_bi).?));
+    for (0..E * H * (I / 64)) |i| {
+        w2_scp[i] = f32ToBf16(0.03 + 0.01 * @abs(deterministicVal(i + 31)));
+        w2_bip[i] = f32ToBf16(-0.21 + 0.03 * deterministicVal(i + 49));
+    }
+
+    const xsum_b = c.q4_metal_alloc_shared(ctx, ASSIGN * (H / 64) * 4) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(xsum_b);
+    const xsum_s = c.q4_metal_alloc_shared(ctx, ASSIGN * (H / 64) * 4) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(xsum_s);
+    const xq_b = c.q4_metal_alloc_shared(ctx, M * H + ASSIGN * I) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(xq_b);
+    const xst_b = c.q4_metal_alloc_shared(ctx, M * (H / 64) * 8) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(xst_b);
+    const xst_s = c.q4_metal_alloc_shared(ctx, ASSIGN * (H / 64) * 8) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(xst_s);
+    const act_b = c.q4_metal_alloc_shared(ctx, ASSIGN * I * 2) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(act_b);
+    const part_b = c.q4_metal_alloc_shared(ctx, ASSIGN * H * 2) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(part_b);
+    const out_bf = c.q4_metal_alloc_shared(ctx, M * H * 2) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(out_bf);
+    const out_i8 = c.q4_metal_alloc_shared(ctx, M * H * 2) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(out_i8);
+
+    const ps = c.Q4MoeSortParams{ .rows = M, .top_k = TOPK, .n_experts = E, .max_tiles = MAX_TILES };
+    const pm = c.Q4MoeParams{ .rows = M, .hidden_size = H, .inter_size = I, .n_experts = E, .top_k = TOPK, .mode = 5, .group_size = 64 };
+    const px1 = c.Q4XsumParams{ .rows = M, .K = H };
+    const px2 = c.Q4XsumParams{ .rows = @intCast(ASSIGN), .K = I };
+
+    // 1. BF16 NAX MoE reference
+    c.q4_metal_begin(ctx, 0);
+    c.q4_metal_set_buf(ctx, idx_b, 0, 0);
+    c.q4_metal_set_buf(ctx, srk_b, 0, 1);
+    c.q4_metal_set_buf(ctx, tiles_b, 0, 2);
+    c.q4_metal_set_buf(ctx, tcnt_b, 0, 3);
+    c.q4_metal_set_bytes(ctx, &ps, @sizeOf(c.Q4MoeSortParams), 4);
+    c.q4_metal_dispatch_threadgroups(ctx, k_sort, 1, 1, 1, 256, 1, 1);
+
+    c.q4_metal_set_buf(ctx, x_b, 0, 0);
+    c.q4_metal_set_buf(ctx, xsum_b, 0, 1);
+    c.q4_metal_set_bytes(ctx, &px1, @sizeOf(c.Q4XsumParams), 2);
+    c.q4_metal_dispatch_threadgroups(ctx, k_xsum, 1, M, 1, 32, 1, 1);
+
+    c.q4_metal_set_buf(ctx, x_b, 0, 0);
+    c.q4_metal_set_buf(ctx, xsum_b, 0, 1);
+    c.q4_metal_set_buf(ctx, srk_b, 0, 2);
+    c.q4_metal_set_buf(ctx, part_b, 0, 3);
+    c.q4_metal_set_buf(ctx, xsum_s, 0, 4);
+    c.q4_metal_set_bytes(ctx, &pm, @sizeOf(c.Q4MoeParams), 5);
+    c.q4_metal_dispatch_threadgroups(ctx, k_g_bf, @intCast(ASSIGN), 1, 1, 256, 1, 1);
+
+    c.q4_metal_set_buf(ctx, part_b, 0, 0);
+    c.q4_metal_set_buf(ctx, srk_b, 0, 1);
+    c.q4_metal_set_buf(ctx, tiles_b, 0, 2);
+    c.q4_metal_set_buf(ctx, tcnt_b, 0, 3);
+    c.q4_metal_set_buf(ctx, w13_w, 0, 4);
+    c.q4_metal_set_buf(ctx, w13_sc, 0, 5);
+    c.q4_metal_set_buf(ctx, w13_bi, 0, 6);
+    c.q4_metal_set_buf(ctx, act_b, 0, 7);
+    c.q4_metal_set_bytes(ctx, &pm, @sizeOf(c.Q4MoeParams), 8);
+    c.q4_metal_set_buf(ctx, xsum_s, 0, 9);
+    c.q4_metal_dispatch_threadgroups(ctx, k_w13_bf, I / 32, MAX_TILES, 1, 128, 1, 1);
+
+    c.q4_metal_set_buf(ctx, act_b, 0, 0);
+    c.q4_metal_set_buf(ctx, xsum_b, 0, 1);
+    c.q4_metal_set_bytes(ctx, &px2, @sizeOf(c.Q4XsumParams), 2);
+    c.q4_metal_dispatch_threadgroups(ctx, k_xsum, 1, @intCast(ASSIGN), 1, 32, 1, 1);
+
+    c.q4_metal_set_buf(ctx, act_b, 0, 0);
+    c.q4_metal_set_buf(ctx, srk_b, 0, 1);
+    c.q4_metal_set_buf(ctx, tw_b, 0, 2);
+    c.q4_metal_set_buf(ctx, tiles_b, 0, 3);
+    c.q4_metal_set_buf(ctx, tcnt_b, 0, 4);
+    c.q4_metal_set_buf(ctx, w2_w, 0, 5);
+    c.q4_metal_set_buf(ctx, w2_sc, 0, 6);
+    c.q4_metal_set_buf(ctx, w2_bi, 0, 7);
+    c.q4_metal_set_buf(ctx, part_b, 0, 8);
+    c.q4_metal_set_bytes(ctx, &pm, @sizeOf(c.Q4MoeParams), 9);
+    c.q4_metal_set_buf(ctx, xsum_b, 0, 10);
+    c.q4_metal_dispatch_threadgroups(ctx, k_w2_bf, H / 64, MAX_TILES, 1, 128, 1, 1);
+
+    c.q4_metal_set_buf(ctx, part_b, 0, 0);
+    c.q4_metal_set_buf(ctx, out_bf, 0, 1);
+    c.q4_metal_set_bytes(ctx, &pm, @sizeOf(c.Q4MoeParams), 2);
+    c.q4_metal_dispatch_threadgroups(ctx, k_sum, M, 1, 1, 256, 1, 1);
+
+    // 2. W4A8 INT8 NAX MoE candidate
+    c.q4_metal_set_buf(ctx, x_b, 0, 0);
+    c.q4_metal_set_buf(ctx, xq_b, 0, 1);
+    c.q4_metal_set_buf(ctx, xst_b, 0, 2);
+    c.q4_metal_set_bytes(ctx, &px1, @sizeOf(c.Q4XsumParams), 3);
+    c.q4_metal_dispatch_threadgroups(ctx, k_qact, H / 64, (M + 3) / 4, 1, 128, 1, 1);
+
+    c.q4_metal_set_buf(ctx, xq_b, 0, 0);
+    c.q4_metal_set_buf(ctx, xst_b, 0, 1);
+    c.q4_metal_set_buf(ctx, srk_b, 0, 2);
+    c.q4_metal_set_buf(ctx, part_b, 0, 3);
+    c.q4_metal_set_buf(ctx, xst_s, 0, 4);
+    c.q4_metal_set_bytes(ctx, &pm, @sizeOf(c.Q4MoeParams), 5);
+    c.q4_metal_dispatch_threadgroups(ctx, k_g_i8, @intCast(ASSIGN), 1, 1, 128, 1, 1);
+
+    c.q4_metal_set_buf(ctx, part_b, 0, 0);
+    c.q4_metal_set_buf(ctx, srk_b, 0, 1);
+    c.q4_metal_set_buf(ctx, tiles_b, 0, 2);
+    c.q4_metal_set_buf(ctx, tcnt_b, 0, 3);
+    c.q4_metal_set_buf(ctx, w13_w, 0, 4);
+    c.q4_metal_set_buf(ctx, w13_sc, 0, 5);
+    c.q4_metal_set_buf(ctx, w13_bi, 0, 6);
+    c.q4_metal_set_buf(ctx, act_b, 0, 7);
+    c.q4_metal_set_bytes(ctx, &pm, @sizeOf(c.Q4MoeParams), 8);
+    c.q4_metal_set_buf(ctx, xst_s, 0, 9);
+    c.q4_metal_dispatch_threadgroups(ctx, k_w13_i8, I / 32, MAX_TILES, 1, 128, 1, 1);
+
+    const act_q_off: usize = M * H;
+    c.q4_metal_set_buf(ctx, act_b, 0, 0);
+    c.q4_metal_set_buf(ctx, xq_b, act_q_off, 1);
+    c.q4_metal_set_buf(ctx, xst_s, 0, 2);
+    c.q4_metal_set_bytes(ctx, &px2, @sizeOf(c.Q4XsumParams), 3);
+    c.q4_metal_dispatch_threadgroups(ctx, k_qact, I / 64, @intCast((ASSIGN + 3) / 4), 1, 128, 1, 1);
+
+    c.q4_metal_set_buf(ctx, xq_b, act_q_off, 0);
+    c.q4_metal_set_buf(ctx, srk_b, 0, 1);
+    c.q4_metal_set_buf(ctx, tw_b, 0, 2);
+    c.q4_metal_set_buf(ctx, tiles_b, 0, 3);
+    c.q4_metal_set_buf(ctx, tcnt_b, 0, 4);
+    c.q4_metal_set_buf(ctx, w2_w, 0, 5);
+    c.q4_metal_set_buf(ctx, w2_sc, 0, 6);
+    c.q4_metal_set_buf(ctx, w2_bi, 0, 7);
+    c.q4_metal_set_buf(ctx, part_b, 0, 8);
+    c.q4_metal_set_bytes(ctx, &pm, @sizeOf(c.Q4MoeParams), 9);
+    c.q4_metal_set_buf(ctx, xst_s, 0, 10);
+    c.q4_metal_dispatch_threadgroups(ctx, k_w2_i8, H / 64, MAX_TILES, 1, 128, 1, 1);
+
+    c.q4_metal_set_buf(ctx, part_b, 0, 0);
+    c.q4_metal_set_buf(ctx, out_i8, 0, 1);
+    c.q4_metal_set_bytes(ctx, &pm, @sizeOf(c.Q4MoeParams), 2);
+    c.q4_metal_dispatch_threadgroups(ctx, k_sum, M, 1, 1, 256, 1, 1);
+    _ = c.q4_metal_commit_wait(ctx);
+
+    const obf: [*]const u16 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(out_bf).?));
+    const oi8: [*]const u16 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(out_i8).?));
+    var dot_ab: f64 = 0;
+    var norm_a: f64 = 0;
+    var norm_b: f64 = 0;
+    for (0..M * H) |i| {
+        const a = @as(f64, bf16ToF32(oi8[i]));
+        const b = @as(f64, bf16ToF32(obf[i]));
+        dot_ab += a * b;
+        norm_a += a * a;
+        norm_b += b * b;
+    }
+    const cos = dot_ab / (@sqrt(norm_a) * @sqrt(norm_b));
+    try std.testing.expect(cos > 0.9995);
+}
+
+test "GPU parity: Zero-SRAM q4_qmm_bf16_nax (ragged N=260) and q4_hc_up_combine_nax match reference bit-for-bit" {
+    const ctx = try openTestMetal();
+    defer c.q4_metal_free(ctx);
+
+    const k_old = c.q4_metal_get_kernel(ctx, "q4_qmm_nax");
+    const k_bf16 = c.q4_metal_get_kernel(ctx, "q4_qmm_bf16_nax");
+    const k_comb = c.q4_metal_get_kernel(ctx, "q4_hc_combine");
+    const k_fused = c.q4_metal_get_kernel(ctx, "q4_hc_up_combine_nax");
+    try std.testing.expect(k_old >= 0 and k_bf16 >= 0 and k_comb >= 0 and k_fused >= 0);
+
+    // 1. Ragged `hc.down` shape (`M=37, K=256, N=260, mode=0`)
+    {
+        const M: u32 = 37;
+        const K: u32 = 256;
+        const N: u32 = 260;
+        const xb = c.q4_metal_alloc_shared(ctx, M * K * 2) orelse return error.AllocFailed;
+        defer c.q4_metal_buf_free(xb);
+        const wb = c.q4_metal_alloc_shared(ctx, N * K * 2) orelse return error.AllocFailed;
+        defer c.q4_metal_buf_free(wb);
+        const y_ref = c.q4_metal_alloc_shared(ctx, M * N * 2) orelse return error.AllocFailed;
+        defer c.q4_metal_buf_free(y_ref);
+        const y_new = c.q4_metal_alloc_shared(ctx, M * N * 2) orelse return error.AllocFailed;
+        defer c.q4_metal_buf_free(y_new);
+
+        const xp: [*]u16 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(xb).?));
+        const wp: [*]u16 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(wb).?));
+        for (0..M * K) |i| xp[i] = f32ToBf16(deterministicVal(i + 5));
+        for (0..N * K) |i| wp[i] = f32ToBf16(deterministicVal(i + 19) * 0.25);
+
+        const p = c.Q4QmmParams{ .M = M, .N = N, .K = K, .mode = 0, .group_size = 0 };
+        c.q4_metal_begin(ctx, 0);
+        c.q4_metal_set_buf(ctx, xb, 0, 0);
+        c.q4_metal_set_buf(ctx, wb, 0, 1);
+        c.q4_metal_set_buf(ctx, wb, 0, 2);
+        c.q4_metal_set_buf(ctx, wb, 0, 3);
+        c.q4_metal_set_buf(ctx, y_ref, 0, 4);
+        c.q4_metal_set_bytes(ctx, &p, @sizeOf(c.Q4QmmParams), 5);
+        c.q4_metal_set_buf(ctx, xb, 0, 6);
+        c.q4_metal_dispatch_threadgroups(ctx, k_old, (N + 63) / 64, (M + 63) / 64, 1, 128, 1, 1);
+
+        c.q4_metal_set_buf(ctx, xb, 0, 0);
+        c.q4_metal_set_buf(ctx, wb, 0, 1);
+        c.q4_metal_set_buf(ctx, y_new, 0, 2);
+        c.q4_metal_set_bytes(ctx, &p, @sizeOf(c.Q4QmmParams), 3);
+        c.q4_metal_dispatch_threadgroups(ctx, k_bf16, (N + 63) / 64, (M + 63) / 64, 1, 128, 1, 1);
+        _ = c.q4_metal_commit_wait(ctx);
+
+        const r0: [*]const u16 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(y_ref).?));
+        const r1: [*]const u16 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(y_new).?));
+        for (0..M * N) |i| try std.testing.expectEqual(r0[i], r1[i]);
+    }
+
+    // 2. Fused `q4_hc_up_combine_nax` (`M=37, K=256, H=256, hc=4`) bit-exact vs `q4_qmm_nax + q4_hc_combine`
+    {
+        const M: u32 = 37;
+        const K: u32 = 256;
+        const H: u32 = 256;
+        const HC: u32 = 4;
+        const wlow_b = c.q4_metal_alloc_shared(ctx, M * K * 2) orelse return error.AllocFailed;
+        defer c.q4_metal_buf_free(wlow_b);
+        const norm_b = c.q4_metal_alloc_shared(ctx, M * H * HC * 2) orelse return error.AllocFailed;
+        defer c.q4_metal_buf_free(norm_b);
+        const upw_b = c.q4_metal_alloc_shared(ctx, (H * HC) * K * 2) orelse return error.AllocFailed;
+        defer c.q4_metal_buf_free(upw_b);
+        const up_tmp = c.q4_metal_alloc_shared(ctx, M * H * HC * 2) orelse return error.AllocFailed;
+        defer c.q4_metal_buf_free(up_tmp);
+        const out_ref = c.q4_metal_alloc_shared(ctx, M * H * 2) orelse return error.AllocFailed;
+        defer c.q4_metal_buf_free(out_ref);
+        const out_new = c.q4_metal_alloc_shared(ctx, M * H * 2) orelse return error.AllocFailed;
+        defer c.q4_metal_buf_free(out_new);
+
+        const wlp: [*]u16 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(wlow_b).?));
+        const nrp: [*]u16 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(norm_b).?));
+        const uwp: [*]u16 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(upw_b).?));
+        for (0..M * K) |i| wlp[i] = f32ToBf16(deterministicVal(i + 11));
+        for (0..M * H * HC) |i| nrp[i] = f32ToBf16(deterministicVal(i + 29));
+        for (0..(H * HC) * K) |i| uwp[i] = f32ToBf16(deterministicVal(i + 47) * 0.2);
+
+        const p_qmm = c.Q4QmmParams{ .M = M, .N = H * HC, .K = K, .mode = 0, .group_size = 0 };
+        const p_cmb = c.Q4HcCombineParams{ .rows = M, .hidden_size = H, .hc_count = HC };
+        const p_fus = c.Q4QmmParams{ .M = M, .N = H, .K = K, .mode = 0, .group_size = 0, .flags = HC };
+
+        c.q4_metal_begin(ctx, 0);
+        c.q4_metal_set_buf(ctx, wlow_b, 0, 0);
+        c.q4_metal_set_buf(ctx, upw_b, 0, 1);
+        c.q4_metal_set_buf(ctx, up_tmp, 0, 2);
+        c.q4_metal_set_bytes(ctx, &p_qmm, @sizeOf(c.Q4QmmParams), 3);
+        c.q4_metal_dispatch_threadgroups(ctx, k_bf16, (H * HC + 63) / 64, (M + 63) / 64, 1, 128, 1, 1);
+
+        c.q4_metal_set_buf(ctx, norm_b, 0, 0);
+        c.q4_metal_set_buf(ctx, up_tmp, 0, 1);
+        c.q4_metal_set_buf(ctx, out_ref, 0, 2);
+        c.q4_metal_set_bytes(ctx, &p_cmb, @sizeOf(c.Q4HcCombineParams), 3);
+        c.q4_metal_dispatch_threadgroups(ctx, k_comb, M, 1, 1, 256, 1, 1);
+
+        c.q4_metal_set_buf(ctx, wlow_b, 0, 0);
+        c.q4_metal_set_buf(ctx, norm_b, 0, 1);
+        c.q4_metal_set_buf(ctx, upw_b, 0, 2);
+        c.q4_metal_set_buf(ctx, out_new, 0, 3);
+        c.q4_metal_set_bytes(ctx, &p_fus, @sizeOf(c.Q4QmmParams), 4);
+        c.q4_metal_dispatch_threadgroups(ctx, k_fused, (H + 63) / 64, (M + 63) / 64, 1, 128, 1, 1);
+        _ = c.q4_metal_commit_wait(ctx);
+
+        const r0: [*]const u16 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(out_ref).?));
+        const r1: [*]const u16 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(out_new).?));
+        for (0..M * H) |i| try std.testing.expectEqual(r0[i], r1[i]);
+    }
+}
+
+test "GPU parity: q4_qsa_attn_nax_sparse_gqa8 matches q4_qsa_attn_gqa8_single across BF16, Q8, and Q4 KV" {
+    const ctx = try openTestMetal();
+    defer c.q4_metal_free(ctx);
+
+    const k_prep = c.q4_metal_get_kernel(ctx, "q4_qsa_qk_rope_append");
+    const k_ref = c.q4_metal_get_kernel(ctx, "q4_qsa_attn_gqa8_single");
+    const k_nax = c.q4_metal_get_kernel(ctx, "q4_qsa_attn_nax_sparse_gqa8");
+    try std.testing.expect(k_prep >= 0 and k_ref >= 0 and k_nax >= 0);
+
+    const T: u32 = 46; // 11 complete 4-token blocks (0..10) + partial tail block 11 (tokens 44..45)
+    const H: u32 = 16;
+    const KVH: u32 = 2;
+    const D: u32 = 256;
+    const blk_toks: u32 = 16;
+    const num_blks: u32 = 3;
+    const max_sel: u32 = 12;
+
+    const qproj_b = c.q4_metal_alloc_shared(ctx, T * H * 2 * D * 2) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(qproj_b);
+    const kproj_b = c.q4_metal_alloc_shared(ctx, T * KVH * D * 2) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(kproj_b);
+    const vproj_b = c.q4_metal_alloc_shared(ctx, T * KVH * D * 2) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(vproj_b);
+    const qn_b = c.q4_metal_alloc_shared(ctx, D * 2) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(qn_b);
+    const kn_b = c.q4_metal_alloc_shared(ctx, D * 2) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(kn_b);
+    const q_b = c.q4_metal_alloc_shared(ctx, T * H * D * 2) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(q_b);
+    const g_b = c.q4_metal_alloc_shared(ctx, T * H * D * 2) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(g_b);
+    const sl_b = c.q4_metal_alloc_shared(ctx, T * 4) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(sl_b);
+    const pos_b = c.q4_metal_alloc_shared(ctx, T * 4) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(pos_b);
+    const btbl_b = c.q4_metal_alloc_shared(ctx, num_blks * 4) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(btbl_b);
+    const sel_blks_b = c.q4_metal_alloc_shared(ctx, T * max_sel * 4) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(sel_blks_b);
+    const sel_cnt_b = c.q4_metal_alloc_shared(ctx, T * 4) orelse return error.AllocFailed;
+    defer c.q4_metal_buf_free(sel_cnt_b);
+
+    const qpp: [*]u16 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(qproj_b).?));
+    for (0..T * H * 2 * D) |i| qpp[i] = f32ToBf16(deterministicVal(i + 7));
+    const kpp: [*]u16 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(kproj_b).?));
+    for (0..T * KVH * D) |i| kpp[i] = f32ToBf16(deterministicVal(i + 23));
+    const vpp: [*]u16 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(vproj_b).?));
+    for (0..T * KVH * D) |i| vpp[i] = f32ToBf16(deterministicVal(i + 41));
+    const qnp: [*]u16 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(qn_b).?));
+    const knp: [*]u16 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(kn_b).?));
+    for (0..D) |i| {
+        qnp[i] = f32ToBf16(1.0);
+        knp[i] = f32ToBf16(1.0);
+    }
+    const slp: [*]u32 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(sl_b).?));
+    const posp: [*]u32 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(pos_b).?));
+    const sbp: [*]u32 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(sel_blks_b).?));
+    const scp: [*]u32 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(sel_cnt_b).?));
+    for (0..T) |t| {
+        slp[t] = 0;
+        posp[t] = @intCast(t);
+        for (0..max_sel) |b| sbp[t * max_sel + b] = 0xFFFFFFFF;
+        if (t >= 32) {
+            // Select non-contiguous sparse blocks (> 8 blocks to exercise 2+ NAX BKV=32 tiles!) + partial tail block
+            const picks = [_]u32{ 0, 2, 3, 5, 6, 7, 1, 4, @intCast(t / 4) };
+            for (picks, 0..) |blk_id, bi| sbp[t * max_sel + bi] = blk_id;
+            scp[t] = picks.len;
+        } else {
+            scp[t] = 0;
+        }
+    }
+    const btp: [*]u32 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(btbl_b).?));
+    btp[0] = 2;
+    btp[1] = 0;
+    btp[2] = 1;
+
+    const ModeCase = struct { mode: u32, slot_bytes: usize };
+    const modes = [_]ModeCase{
+        .{ .mode = 0, .slot_bytes = 512 },
+        .{ .mode = 1, .slot_bytes = 272 },
+        .{ .mode = 2, .slot_bytes = 160 },
+    };
+    for (modes) |mc| {
+        const kp_b = c.q4_metal_alloc_shared(ctx, num_blks * KVH * blk_toks * mc.slot_bytes) orelse return error.AllocFailed;
+        defer c.q4_metal_buf_free(kp_b);
+        const vp_b = c.q4_metal_alloc_shared(ctx, num_blks * KVH * blk_toks * mc.slot_bytes) orelse return error.AllocFailed;
+        defer c.q4_metal_buf_free(vp_b);
+        const out_ref = c.q4_metal_alloc_shared(ctx, T * H * D * 2) orelse return error.AllocFailed;
+        defer c.q4_metal_buf_free(out_ref);
+        const out_nax = c.q4_metal_alloc_shared(ctx, T * H * D * 2) orelse return error.AllocFailed;
+        defer c.q4_metal_buf_free(out_nax);
+        @memset(@as([*]u8, @ptrCast(c.q4_metal_buf_ptr(out_ref).?))[0 .. T * H * D * 2], 0);
+        @memset(@as([*]u8, @ptrCast(c.q4_metal_buf_ptr(out_nax).?))[0 .. T * H * D * 2], 0);
+
+        const p_prep = c.Q4QsaPrepParams{
+            .n_tokens = T,
+            .n_heads = H,
+            .n_kv_heads = KVH,
+            .head_dim = D,
+            .rotary_dim = 64,
+            .kv_block_tokens = blk_toks,
+            .max_blocks_per_seq = num_blks,
+            .rope_theta = 10000000.0,
+            .eps = 1e-6,
+            .kv_mode = mc.mode,
+        };
+        const row_off: u32 = 32;
+        const p_sparse = c.Q4QsaAttnParams{
+            .n_tokens = T,
+            .n_heads = H,
+            .n_kv_heads = KVH,
+            .head_dim = D,
+            .kv_block_tokens = blk_toks,
+            .max_blocks_per_seq = num_blks,
+            .compress_ratio = 4,
+            .max_sel_blocks = max_sel,
+            .token_budget = 32,
+            .scale = 1.0 / 16.0,
+            .kv_mode = mc.mode,
+            .flags = row_off << 16,
+        };
+
+        c.q4_metal_begin(ctx, 0);
+        c.q4_metal_set_buf(ctx, qproj_b, 0, 0);
+        c.q4_metal_set_buf(ctx, kproj_b, 0, 1);
+        c.q4_metal_set_buf(ctx, vproj_b, 0, 2);
+        c.q4_metal_set_buf(ctx, qn_b, 0, 3);
+        c.q4_metal_set_buf(ctx, kn_b, 0, 4);
+        c.q4_metal_set_buf(ctx, q_b, 0, 5);
+        c.q4_metal_set_buf(ctx, g_b, 0, 6);
+        c.q4_metal_set_buf(ctx, kp_b, 0, 7);
+        c.q4_metal_set_buf(ctx, vp_b, 0, 8);
+        c.q4_metal_set_buf(ctx, sl_b, 0, 9);
+        c.q4_metal_set_buf(ctx, pos_b, 0, 10);
+        c.q4_metal_set_buf(ctx, btbl_b, 0, 11);
+        c.q4_metal_set_bytes(ctx, &p_prep, @sizeOf(c.Q4QsaPrepParams), 12);
+        c.q4_metal_dispatch_threadgroups(ctx, k_prep, H + KVH, T, 1, 32, 1, 1);
+
+        c.q4_metal_set_buf(ctx, q_b, 0, 0);
+        c.q4_metal_set_buf(ctx, g_b, 0, 1);
+        c.q4_metal_set_buf(ctx, kp_b, 0, 2);
+        c.q4_metal_set_buf(ctx, vp_b, 0, 3);
+        c.q4_metal_set_buf(ctx, sl_b, 0, 4);
+        c.q4_metal_set_buf(ctx, pos_b, 0, 5);
+        c.q4_metal_set_buf(ctx, btbl_b, 0, 6);
+        c.q4_metal_set_buf(ctx, sel_blks_b, 0, 7);
+        c.q4_metal_set_buf(ctx, sel_cnt_b, 0, 8);
+        c.q4_metal_set_buf(ctx, out_ref, 0, 9);
+        c.q4_metal_set_bytes(ctx, &p_sparse, @sizeOf(c.Q4QsaAttnParams), 10);
+        c.q4_metal_dispatch_threadgroups(ctx, k_ref, KVH, T - row_off, 1, 128, 1, 1);
+
+        c.q4_metal_set_buf(ctx, q_b, 0, 0);
+        c.q4_metal_set_buf(ctx, g_b, 0, 1);
+        c.q4_metal_set_buf(ctx, kp_b, 0, 2);
+        c.q4_metal_set_buf(ctx, vp_b, 0, 3);
+        c.q4_metal_set_buf(ctx, sl_b, 0, 4);
+        c.q4_metal_set_buf(ctx, pos_b, 0, 5);
+        c.q4_metal_set_buf(ctx, btbl_b, 0, 6);
+        c.q4_metal_set_buf(ctx, sel_blks_b, 0, 7);
+        c.q4_metal_set_buf(ctx, sel_cnt_b, 0, 8);
+        c.q4_metal_set_buf(ctx, out_nax, 0, 9);
+        c.q4_metal_set_bytes(ctx, &p_sparse, @sizeOf(c.Q4QsaAttnParams), 10);
+        c.q4_metal_dispatch_threadgroups(ctx, k_nax, KVH, T - row_off, 1, 128, 1, 1);
+        _ = c.q4_metal_commit_wait(ctx);
+
+        const orp: [*]const u16 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(out_ref).?));
+        const onp: [*]const u16 = @ptrCast(@alignCast(c.q4_metal_buf_ptr(out_nax).?));
+        var max_err: f32 = 0;
+        for (row_off * H * D..T * H * D) |i| {
+            const e = @abs(bf16ToF32(onp[i]) - bf16ToF32(orp[i]));
+            if (e > max_err) max_err = e;
+        }
+        try std.testing.expect(max_err < 0.02);
+    }
+}

@@ -29,6 +29,7 @@ const help_text =
     \\             [--host 127.0.0.1] [--port 8090] [--memory-cap-mib N]
     \\             [--qwen4-model DIR] [--qwen4-draft-model DIR] [--qwen4-spec off|mtp|dflash2] [--qwen4-kv bf16|q8|q4]
     \\             [--qwen4-ctx 262144] [--qwen4-max-batch 8] [--qwen4-prefix-cache 16]
+    \\             [--qwen4-prefill-mode int8|bf16] [--qwen4-prefill-chunk 4096]
     \\             [--inkling-model DIR] [--inkling-kv q4|q8|bf16] [--inkling-ctx 1048576]
     \\             [--audio-models-dir DIR] [--yue2-dir DIR] [--loras-dir DIR]
     \\             [--codec-precision fast|fp32] [--yue2-quant auto|bf16|q8_0]
@@ -164,6 +165,10 @@ fn run(init: std.process.Init) !void {
                     ucfg.qwen4_kv = std.meta.stringToEnum(qwen4_cli.specs.KvCacheMode, val) orelse return error.InvalidKvMode;
                 } else if (std.mem.eql(u8, flag, "--qwen4-spec")) {
                     ucfg.qwen4_spec = std.meta.stringToEnum(qwen4_cli.spec.SpecMode, val) orelse return error.InvalidSpecMode;
+                } else if (std.mem.eql(u8, flag, "--qwen4-prefill-mode")) {
+                    ucfg.qwen4_prefill_mode = qwen4_cli.specs.PrefillMode.fromString(val) orelse return error.InvalidPrefillMode;
+                } else if (std.mem.eql(u8, flag, "--qwen4-prefill-chunk")) {
+                    ucfg.qwen4_prefill_chunk = try std.fmt.parseInt(u32, val, 10);
                 } else if (std.mem.eql(u8, flag, "--inkling-model")) {
                     ucfg.inkling_model_dir = val;
                 } else if (std.mem.eql(u8, flag, "--inkling-ctx")) {

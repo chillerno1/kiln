@@ -29,6 +29,8 @@ pub const UnifiedServeConfig = struct {
     qwen4_max_batch: u16 = 8,
     qwen4_kv: qwen4.specs.KvCacheMode = .q8,
     qwen4_spec: qwen4.spec.SpecMode = .off,
+    qwen4_prefill_mode: qwen4.specs.PrefillMode = .int8,
+    qwen4_prefill_chunk: u32 = 4096,
     qwen4_prefix_cache: usize = 16,
 
     // Inkling 2 Mini options
@@ -104,9 +106,10 @@ pub fn serveUnified(
             .max_slots = cfg.qwen4_max_batch,
             .max_seq_len = cfg.qwen4_ctx,
             .total_kv_blocks = @as(u32, cfg.qwen4_max_batch) * blks_per_seq,
-            .prefill_chunk = 512,
+            .prefill_chunk = cfg.qwen4_prefill_chunk,
             .kv_mode = cfg.qwen4_kv,
             .exec_mode = .flash,
+            .prefill_mode = cfg.qwen4_prefill_mode,
             .force_rebuild_cache = false,
         });
         errdefer q.eng.deinit();

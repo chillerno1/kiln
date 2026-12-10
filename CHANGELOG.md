@@ -2,6 +2,17 @@
 
 All notable changes to `kiln` are documented in this file.
 
+## [0.1.1] - 2026-12-10
+
+### Added
+- **Shared Core `INT8` Metal 4.0 NAX GEMM & Activation Quantizers (`core/metal/` & `shaders/include/kiln_nax_gemm.h`):**
+  - Reusable `kiln_quantize_i8_row_bf16`, `kiln_quantize_i8_gs64_bf16`, `kiln_gemm_i8_bf16_nax`, and `kiln_gemm_i8_f32_nax` (`int8_t x int8_t -> int32_t` via `mpp::tensor_ops::matmul2d` with per-row and `gs=64` group scaling, residual/bias epilogues, and `core/tests.zig` ragged CPU-oracle & PSO gates).
+- **Hybrid `W4A8`/`W6A8`/`W8A8` `INT8` NAX Cold Prefill & Quantized/Sparse GQA8 NAX FlashAttention (`engines/qwen4/` & `engines/gateway.zig`):**
+  - On-the-fly `gs=64` `INT8` activation quantization (`q4_act_quant_i8_gs64`) with exact quantized bias-shift cancellation, `10.0 KiB` `3×`-occupancy `q4_qmm_i8_nax_64` (`Q4`/`Q6`/`Q8`), and token-sorted `W4A8` `INT8` NAX 256-expert MoE (`q4_moe_gather_xq_i8`, `q4_moe_w13_i8_nax`, `q4_moe_w2_i8_nax`) for `M > 64` across Layers `1..39` (keeping `0` extra weight RAM, Layer `0` + PLE in `BF16`, and `M <= 64` speculative decode `100%` `BF16`).
+  - `q4_qsa_attn_nax_prefill_qkv` (`Q8`/`Q4` paged KV NAX FlashAttention), `q4_qsa_attn_nax_sparse_gqa8` (8:1 GQA Sparse NAX FlashAttention for `pos >= 2,048`), vectorized `q4_qsa_idx_select_topk`, zero-SRAM `q4_qmm_bf16_nax` + fused `q4_hc_up_combine_nax`, and configurable `--prefill-mode int8|bf16` (default `int8`) + `--prefill-chunk` (default `4096`), lifting `Q8`-KV serving prefill **`2.85×`** at `2,048` tokens (`2,955.7 -> 8,429.8 tok/s`) and **`2.86×`** at `4,096` tokens (`2,745.3 -> 7,859.0 tok/s`; **`8,973.5 tok/s`** at `2K` and **`8,161.5 tok/s`** at `4K` with `BF16` KV).
+- **Knowledge Base (`kb/metal4-nax/`):**
+  - Added `factored-affine-w4a8-int8-nax-prefill.md` (`803` embedded optimization cards total).
+
 ## [0.1.0] - 2026-12-10
 
 ### Added

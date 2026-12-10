@@ -24,11 +24,19 @@ test "Metal 4.0 static PSO resource gate passes on all core kernels" {
         try info.checkGate(128, 32768);
     }
 
+    for (std.enums.values(kiln.gemm.I8Variant)) |v| {
+        const k = try kiln.gemm.I8Kernel.load(ctx, v);
+        const info = try ctx.pipelineInfo(k.id);
+        try info.checkGate(128, 32768);
+    }
+
     for ([_][:0]const u8{
         "kiln_bench_bw_copy",
         "kiln_bench_nax_bf16",
         "kiln_bench_nax_f16",
         "kiln_bench_nax_i8",
+        "kiln_quantize_i8_row_bf16",
+        "kiln_quantize_i8_gs64_bf16",
         "kiln_rmsnorm_bf16",
         "kiln_argmax_stage1_bf16",
         "kiln_argmax_stage2",
@@ -95,6 +103,107 @@ test "Metal 4.0 NAX BF16 GEMM handles ragged dynamic edge slices + FP32 bias + r
 
     for (expected, c) |exp, got| {
         try std.testing.expectApproxEqAbs(exp, got, 1e-4);
+    }
+}
+
+test "Metal 4.0 INT8 x INT8 -> INT32 NAX GEMM and INT8 quantizers match CPU oracle on ragged shapes" {
+    const ctx = try openTestMetal();
+    defer ctx.deinit();
+
+    const M: u32 = 37;
+    const N: u32 = 69;
+    const K: u32 = 192; // 3 x 64 groups
+
+    const x_bf16_buf = try ctx.allocShared(M * K * 2);
+    defer x_bf16_buf.deinit();
+    const a_buf = try ctx.allocShared(M * K);
+    defer a_buf.deinit();
+    const b_buf = try ctx.allocShared(N * K);
+    defer b_buf.deinit();
+    const a_scale_buf = try ctx.allocShared(M * 4);
+    defer a_scale_buf.deinit();
+    const b_scale_buf = try ctx.allocShared(N * 4);
+    defer b_scale_buf.deinit();
+    const xstat_buf = try ctx.allocShared(M * (K / 64) * 8);
+    defer xstat_buf.deinit();
+    const bias_buf = try ctx.allocShared(N * 4);
+    defer bias_buf.deinit();
+    const c_buf = try ctx.allocShared(M * N * 4);
+    defer c_buf.deinit();
+
+    const x_bf16 = x_bf16_buf.asSlice(u16);
+    for (x_bf16, 0..) |*v, i| v.* = kiln.gemm.f32ToBf16((@as(f32, @floatFromInt(i % 23)) - 11.0) * 0.25);
+
+    const b = b_buf.asSlice(i8);
+    for (b, 0..) |*v, i| v.* = @intCast(@as(i32, @intCast((i * 7) % 127)) - 63);
+    const b_sc = b_scale_buf.asSlice(f32);
+    for (b_sc, 0..) |*v, i| v.* = 0.0125 + @as(f32, @floatFromInt(i % 5)) * 0.005;
+    const bias = bias_buf.asSlice(f32);
+    for (bias, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i)) * -0.0625;
+    const c = c_buf.asSlice(f32);
+    for (c, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i % 9)) * 0.25;
+
+    const c_init = try std.testing.allocator.alloc(f32, M * N);
+    defer std.testing.allocator.free(c_init);
+    @memcpy(c_init, c);
+
+    // 1. Verify group-64 quantizer + exact quantized xsum sidecar
+    const k_qgs64 = try ctx.getKernel("kiln_quantize_i8_gs64_bf16");
+    const qp: kiln.gemm.I8QuantParams = .{ .rows = M, .K = K, .group_size = 64, ._pad0 = 0 };
+    try ctx.begin(false);
+    errdefer ctx.discard();
+    ctx.setBuf(&x_bf16_buf, 0, 0);
+    ctx.setBuf(&a_buf, 0, 1);
+    ctx.setBuf(&xstat_buf, 0, 2);
+    ctx.setParams(kiln.gemm.I8QuantParams, &qp, 3);
+    ctx.dispatchThreadgroups(k_qgs64, .{ K / 64, (M + 3) / 4, 1 }, .{ 128, 1, 1 });
+    _ = try ctx.commitWait();
+
+    const a_gs = a_buf.asSlice(i8);
+    const xstat = xstat_buf.asSlice([2]f32);
+    for (0..M) |m| {
+        for (0..(K / 64)) |g| {
+            const st = xstat[m * (K / 64) + g];
+            var qsum: i32 = 0;
+            for (0..64) |j| qsum += a_gs[m * K + g * 64 + j];
+            try std.testing.expectApproxEqAbs(st[0] * @as(f32, @floatFromInt(qsum)), st[1], 1e-5);
+        }
+    }
+
+    // 2. Quantize per-row and run INT8 x INT8 -> INT32 NAX GEMM
+    const k_qrow = try ctx.getKernel("kiln_quantize_i8_row_bf16");
+    const kernel = try kiln.gemm.I8Kernel.load(ctx, .kiln_gemm_i8_f32_nax);
+    try ctx.begin(false);
+    errdefer ctx.discard();
+    ctx.setBuf(&x_bf16_buf, 0, 0);
+    ctx.setBuf(&a_buf, 0, 1);
+    ctx.setBuf(&a_scale_buf, 0, 2);
+    ctx.setParams(kiln.gemm.I8QuantParams, &qp, 3);
+    ctx.dispatchThreadgroups(k_qrow, .{ (M + 3) / 4, 1, 1 }, .{ 128, 1, 1 });
+    try kiln.gemm.dispatchI8(
+        ctx,
+        kernel,
+        .{ .M = M, .N = N, .K = K, .flags = kiln.gemm.flag_bias_f32 | kiln.gemm.flag_residual },
+        .whole(&a_buf),
+        .whole(&b_buf),
+        .whole(&a_scale_buf),
+        .whole(&b_scale_buf),
+        .whole(&c_buf),
+        .whole(&bias_buf),
+    );
+    _ = try ctx.commitWait();
+
+    const a = a_buf.asSlice(i8);
+    const a_sc = a_scale_buf.asSlice(f32);
+    for (0..M) |m| {
+        for (0..N) |n| {
+            var isum: i32 = 0;
+            for (0..K) |k| {
+                isum += @as(i32, a[m * K + k]) * @as(i32, b[n * K + k]);
+            }
+            const exp = @as(f32, @floatFromInt(isum)) * (a_sc[m] * b_sc[n]) + bias[n] + c_init[m * N + n];
+            try std.testing.expectApproxEqAbs(exp, c[m * N + n], 1e-4);
+        }
     }
 }
 

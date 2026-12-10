@@ -217,6 +217,8 @@ fn runGenerate(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
     var tap_shift: i8 = 0;
     var mtp_pos_offset: i32 = 0;
     var kv_mode: specs.KvCacheMode = .bf16;
+    var prefill_mode: specs.PrefillMode = .int8;
+    var prefill_chunk: u32 = 4096;
     var verify_parity: bool = false;
 
     var i: usize = 2;
@@ -260,6 +262,12 @@ fn runGenerate(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
         } else if (std.mem.eql(u8, args[i], "--kv-mode") and i + 1 < args.len) {
             i += 1;
             kv_mode = specs.KvCacheMode.fromString(args[i]) orelse return error.InvalidKvMode;
+        } else if (std.mem.eql(u8, args[i], "--prefill-mode") and i + 1 < args.len) {
+            i += 1;
+            prefill_mode = specs.PrefillMode.fromString(args[i]) orelse return error.InvalidPrefillMode;
+        } else if (std.mem.eql(u8, args[i], "--prefill-chunk") and i + 1 < args.len) {
+            i += 1;
+            prefill_chunk = try std.fmt.parseInt(u32, args[i], 10);
         } else if (std.mem.eql(u8, args[i], "--verify-parity")) {
             verify_parity = true;
         } else if (std.mem.eql(u8, args[i], "--raw")) {
@@ -290,9 +298,10 @@ fn runGenerate(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
         .max_slots = 1,
         .max_seq_len = max_ctx,
         .total_kv_blocks = blocks_needed,
-        .prefill_chunk = 512,
+        .prefill_chunk = prefill_chunk,
         .kv_mode = kv_mode,
         .exec_mode = if (bit_locked) .bit_locked else .flash,
+        .prefill_mode = prefill_mode,
         .force_rebuild_cache = rebuild_cache,
     });
     defer eng.deinit();
@@ -453,6 +462,8 @@ fn runBenchBatch(allocator: std.mem.Allocator, args: []const [:0]const u8) !void
     var ctx_len: u32 = 512;
     var steps: u32 = 32;
     var kv_mode: specs.KvCacheMode = .bf16;
+    var prefill_mode: specs.PrefillMode = .int8;
+    var prefill_chunk: u32 = 4096;
     var rebuild_cache: bool = false;
 
     var i: usize = 2;
@@ -472,6 +483,12 @@ fn runBenchBatch(allocator: std.mem.Allocator, args: []const [:0]const u8) !void
         } else if (std.mem.eql(u8, args[i], "--kv-mode") and i + 1 < args.len) {
             i += 1;
             kv_mode = specs.KvCacheMode.fromString(args[i]) orelse return error.InvalidKvMode;
+        } else if (std.mem.eql(u8, args[i], "--prefill-mode") and i + 1 < args.len) {
+            i += 1;
+            prefill_mode = specs.PrefillMode.fromString(args[i]) orelse return error.InvalidPrefillMode;
+        } else if (std.mem.eql(u8, args[i], "--prefill-chunk") and i + 1 < args.len) {
+            i += 1;
+            prefill_chunk = try std.fmt.parseInt(u32, args[i], 10);
         } else if (std.mem.eql(u8, args[i], "--rebuild-cache")) {
             rebuild_cache = true;
         }
@@ -488,8 +505,9 @@ fn runBenchBatch(allocator: std.mem.Allocator, args: []const [:0]const u8) !void
         .max_slots = batch,
         .max_seq_len = max_seq,
         .total_kv_blocks = @as(u32, batch) * blks_per_seq,
-        .prefill_chunk = 512,
+        .prefill_chunk = prefill_chunk,
         .kv_mode = kv_mode,
+        .prefill_mode = prefill_mode,
         .force_rebuild_cache = rebuild_cache,
     });
     defer eng.deinit();
@@ -534,6 +552,7 @@ fn runProfile(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
     var model_arg: ?[]const u8 = null;
     var ctx_len: u32 = 512;
     var kv_mode: specs.KvCacheMode = .bf16;
+    var prefill_mode: specs.PrefillMode = .int8;
     var rebuild_cache: bool = false;
 
     var i: usize = 2;
@@ -547,6 +566,9 @@ fn runProfile(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
         } else if (std.mem.eql(u8, args[i], "--kv-mode") and i + 1 < args.len) {
             i += 1;
             kv_mode = specs.KvCacheMode.fromString(args[i]) orelse return error.InvalidKvMode;
+        } else if (std.mem.eql(u8, args[i], "--prefill-mode") and i + 1 < args.len) {
+            i += 1;
+            prefill_mode = specs.PrefillMode.fromString(args[i]) orelse return error.InvalidPrefillMode;
         } else if (std.mem.eql(u8, args[i], "--rebuild-cache")) {
             rebuild_cache = true;
         }
@@ -563,8 +585,9 @@ fn runProfile(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
         .max_slots = 16,
         .max_seq_len = max_seq,
         .total_kv_blocks = 16 * blks_per_seq,
-        .prefill_chunk = 2048,
+        .prefill_chunk = 4096,
         .kv_mode = kv_mode,
+        .prefill_mode = prefill_mode,
         .force_rebuild_cache = rebuild_cache,
     });
     defer eng.deinit();
@@ -576,9 +599,10 @@ fn runProfile(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
         .{ .label = "C=16 dec", .rows = 16, .batched = true },
         .{ .label = "512 pf  ", .rows = 512, .batched = false },
         .{ .label = "2048 pf ", .rows = 2048, .batched = false },
+        .{ .label = "4096 pf ", .rows = 4096, .batched = false },
     };
 
-    stdout_print("qwen4max Metal 4.0 Hardware Stage Profile (ctx={d}, {s} KV):\n", .{ ctx_len, @tagName(kv_mode) });
+    stdout_print("qwen4max Metal 4.0 Hardware Stage Profile (ctx={d}, {s} KV, {s} prefill):\n", .{ ctx_len, @tagName(kv_mode), @tagName(prefill_mode) });
     stdout_print("  Mode     |  1-CB ms |   tok/s |  PLEcpu |   HC   | GDNqmm | GDNrec | QSAqmm | QSAatn |  Route | MoEW13 |  MoEW2 | Shared | LMhead | Argmax\n", .{});
     stdout_print("  ---------+----------+---------+---------+--------+--------+--------+--------+--------+--------+--------+--------+--------+--------+-------\n", .{});
     for (cases) |tc| {
@@ -613,6 +637,8 @@ fn runServe(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
     var max_batch: u16 = 16;
     var max_ctx: u32 = 8192;
     var kv_mode: specs.KvCacheMode = .bf16;
+    var prefill_mode: specs.PrefillMode = .int8;
+    var prefill_chunk: u32 = 4096;
     var spec_mode: spec.SpecMode = .off;
     var spec_depth: ?u32 = null;
     var prefix_entries: usize = 8;
@@ -649,6 +675,12 @@ fn runServe(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
         } else if (std.mem.eql(u8, args[i], "--kv-mode") and i + 1 < args.len) {
             i += 1;
             kv_mode = specs.KvCacheMode.fromString(args[i]) orelse return error.InvalidKvMode;
+        } else if (std.mem.eql(u8, args[i], "--prefill-mode") and i + 1 < args.len) {
+            i += 1;
+            prefill_mode = specs.PrefillMode.fromString(args[i]) orelse return error.InvalidPrefillMode;
+        } else if (std.mem.eql(u8, args[i], "--prefill-chunk") and i + 1 < args.len) {
+            i += 1;
+            prefill_chunk = try std.fmt.parseInt(u32, args[i], 10);
         } else if (std.mem.eql(u8, args[i], "--spec") and i + 1 < args.len) {
             i += 1;
             if (std.mem.eql(u8, args[i], "dflash2")) {
@@ -696,9 +728,10 @@ fn runServe(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
         .max_slots = max_batch,
         .max_seq_len = max_ctx,
         .total_kv_blocks = @as(u32, max_batch) * blks_per_seq,
-        .prefill_chunk = 512,
+        .prefill_chunk = prefill_chunk,
         .kv_mode = kv_mode,
         .exec_mode = if (bit_locked) .bit_locked else .flash,
+        .prefill_mode = prefill_mode,
         .force_rebuild_cache = rebuild_cache,
     });
     defer eng.deinit();
@@ -764,7 +797,6 @@ pub fn main(init: std.process.Init) !void {
 }
 
 pub fn runWithArgs(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
-
     if (args.len < 2) {
         printUsage();
         return;

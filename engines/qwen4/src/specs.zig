@@ -204,6 +204,19 @@ pub const ExecutionMode = enum(u8) {
     bit_locked = 1,
 };
 
+pub const PrefillMode = enum(u8) {
+    /// Hybrid W4A8/W6A8/W8A8 INT8 x INT8 -> INT32 NAX cold prefill for M > 64 (Layer 0 + PLE kept in BF16).
+    int8 = 0,
+    /// Pure BF16 activation NAX prefill across all layers.
+    bf16 = 1,
+
+    pub fn fromString(s: []const u8) ?PrefillMode {
+        if (std.mem.eql(u8, s, "int8") or std.mem.eql(u8, s, "i8")) return .int8;
+        if (std.mem.eql(u8, s, "bf16")) return .bf16;
+        return null;
+    }
+};
+
 pub const BufRef = struct {
     offset: usize = 0,
     len: usize = 0,

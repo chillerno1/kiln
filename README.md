@@ -7,7 +7,7 @@
 [![Zig 0.17.1](https://img.shields.io/badge/Zig-0.17.1-f7a41d?logo=zig&logoColor=white)](https://ziglang.org/)
 [![Metal 4.0 NAX](https://img.shields.io/badge/Metal-4.0_NAX-0ea5e9?logo=apple&logoColor=white)](./THEORY.md)
 [![Apple Silicon UMA](https://img.shields.io/badge/Platform-Apple_Silicon_arm64-10b981?logo=apple&logoColor=white)](./THEORY.md)
-[![Knowledge Base](https://img.shields.io/badge/Optimization_KB-802_Cards_(CC0)-8b5cf6)](./kb/SKILL.md)
+[![Knowledge Base](https://img.shields.io/badge/Optimization_KB-803_Cards_(CC0)-8b5cf6)](./kb/SKILL.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 
 *One stripped native binary. Zero Python. Static single-command-buffer Metal 4.0 forward graphs across hybrid MoE LLMs, 1M-context coding engines, rectified-flow audio diffusion, and 3-tower lyrics-to-song.*
@@ -22,7 +22,7 @@
 
 Machine-tuned local engines beat generic tensor-graph runtimes by **`1.45×–2.25×` throughput** and **`21×` warm startup** because each model's forward pass is compiled as a **static, zero-malloc, single-`MTLCommandBuffer` schedule** with model-specific fused Metal 4.0 NAX kernels.
 
-`kiln` standardizes the **80% of systems infrastructure** shared across every engine—the unified Metal 4.0 C/Obj-C runtime, `mpp::tensor_ops::matmul2d` cooperative-tensor headers, 16 KiB page-aligned zero-copy `mmap` containers (`KILNW001`), `madvise`-tuned host tables, paged/ring KV schedulers, speculative depth/governor controllers, single-port multi-modal HTTP/SSE serving, paired `A-B-B-A` non-zero-flush benchmarking, and an embedded 802-card optimization knowledge base—without interposing a graph interpreter on the hot path.
+`kiln` standardizes the **80% of systems infrastructure** shared across every engine—the unified Metal 4.0 C/Obj-C runtime, `mpp::tensor_ops::matmul2d` cooperative-tensor headers, 16 KiB page-aligned zero-copy `mmap` containers (`KILNW001`), `madvise`-tuned host tables, paged/ring KV schedulers, speculative depth/governor controllers, single-port multi-modal HTTP/SSE serving, paired `A-B-B-A` non-zero-flush benchmarking, and an embedded 803-card optimization knowledge base—without interposing a graph interpreter on the hot path.
 
 ![kiln Monorepo Architecture](./assets/architecture.svg)
 
@@ -36,7 +36,7 @@ All timings are serialized warm medians using Metal hardware GPU timestamps (`GP
 
 | Engine / Model | Workload | Baseline / Reference | **`kiln`** | Gain / Footprint |
 |---|---|---:|---:|---|
-| **`qwen4`**<br>`Qwen4-35B-A3B-oQ4e-mtp` | Plain Decode (`C=1`, `ctx=512`)<br>Built-in MTP (`--spec mtp`, `d=2`)<br>**DFlash2 Spec (`--spec dflash2`, `d=7`)**<br>Continuous Batch `C=16` / **`C=64`** (`Q4` KV)<br>Prefill @ `2,048` Tokens<br>Prefix Cache Hit (`1,800` tok TTFT)<br>`131K` Context Total GPU VRAM (`Q4` KV) | `56.9 tok/s` (`v0`)<br>—<br>—<br>`188.3 tok/s` (`v0`)<br>`4,987 tok/s`<br>`557.4 ms` (cold)<br>— | **`175.2 tok/s`**<br>**`249.3 tok/s`**<br>**`394.6 tok/s`**<br>`774.9` / **`884.9 tok/s`**<br>**`7,365 tok/s`**<br>**`2.26 ms`**<br>**`20.41 GiB`** | **3.08×** over `v0`<br>AL `2.55` (no external drafter)<br>**6.93×** over `v0` (AL `6.22`)<br>**4.12×** @ `C=16`<br>Chunk-32 WY GDN + Zero-`s_KV` QSA<br>**246× faster TTFT**<br>`11.92 GiB` PLE in CPU `mmap` (`0 GiB` VRAM) |
+| **`qwen4`**<br>`Qwen4-35B-A3B-oQ4e-mtp` | Plain Decode (`C=1`, `ctx=512`)<br>Built-in MTP (`--spec mtp`, `d=2`)<br>**DFlash2 Spec (`--spec dflash2`, `d=7`)**<br>Continuous Batch `C=16` / **`C=64`** (`Q4` KV)<br>**Prefill @ `2,048` Tokens (`Q8` / `BF16` KV)**<br>**Prefill @ `4,096` Tokens (`Q8` / `BF16` KV)**<br>Prefix Cache Hit (`1,800` tok TTFT)<br>`131K` Context Total GPU VRAM (`Q4` KV) | `56.9 tok/s` (`v0`)<br>—<br>—<br>`188.3 tok/s` (`v0`)<br>`2,956` / `4,415 tok/s` (`v0.1.0`)<br>`2,745` / `2,679 tok/s` (`v0.1.0`)<br>`557.4 ms` (cold)<br>— | **`175.2 tok/s`**<br>**`249.3 tok/s`**<br>**`394.6 tok/s`**<br>`774.9` / **`884.9 tok/s`**<br>**`8,430`** / **`8,974 tok/s`**<br>**`7,859`** / **`8,162 tok/s`**<br>**`2.26 ms`**<br>**`20.41 GiB`** | **3.08×** over `v0`<br>AL `2.55` (no external drafter)<br>**6.93×** over `v0` (AL `6.22`)<br>**4.12×** @ `C=16`<br>**2.85×** (`W4A8`/`W8A8` INT8 NAX + QKV NAX)<br>**2.86×–3.05×** (8:1 GQA Sparse NAX)<br>**246× faster TTFT**<br>`11.92 GiB` PLE in CPU `mmap` (`0 GiB` VRAM) |
 | **`inkling`**<br>`Inkling-2-Mini-oQ4e-mtp` | Warm Startup (`15.14 GiB` zero-copy `mmap`)<br>Prefill @ `4,096` Tokens (`BF16` KV)<br>Plain Decode `L=1` (`d=0`, no spec)<br>**Structured Code + DSpark (`auto`)**<br>Prose / Thinking + DSpark (`auto`)<br>**`1,048,576` (`1M`) Context Total RAM (`Q4` KV)** | `6,600 ms` (`oMLX 0.8.3`)<br>`3,670.6 tok/s` (`oMLX`)<br>`60.8 tok/s` (`oMLX`)<br>`102.3 tok/s` (`oMLX`)<br>`~85.0 tok/s` (`oMLX`)<br>— | **`311.2 ms`**<br>**`5,379.7 tok/s`**<br>**`94.0 tok/s`**<br>**`149.0 tok/s`**<br>**`124.3 tok/s`**<br>**`24.32 GiB`** | **21.2× faster startup**<br>**+46.6%** over `oMLX 0.8.3`<br>**+54.7%** over `oMLX 0.8.3`<br>**+45.7%** (`200/200` bit-exact)<br>**+46.2%** over `oMLX 0.8.3`<br>`40` ring visits + `8` full visits (`0` swap) |
 
 ### 2. Multi-Model Audio Generation (`StepJobBackend` · Async `202` Jobs + SSE + Sync WAV)
@@ -51,7 +51,7 @@ All timings are serialized warm medians using Metal hardware GPU timestamps (`GP
 
 ## Numerical & Speculative Verification Gates
 
-Every release clears **`77/77` automated unit, live Metal 4.0 GPU kernel, and real-checkpoint parity tests** (`zig build test -Doptimize=ReleaseFast`):
+Every release clears **`83/83` automated unit, live Metal 4.0 GPU kernel, and real-checkpoint parity tests** (`zig build test -Doptimize=ReleaseFast`):
 
 | Verification Gate | Verified Guarantee |
 |---|---|
@@ -117,7 +117,7 @@ Serve chat/reasoning/tool-calling LLMs and multi-model audio generation together
 ```
 
 ### 3. Query the Embedded Optimization Knowledge Base (`kiln kb`)
-`kiln` embeds **802 empirical inference optimization cards**—first-party Apple Silicon Metal 4.0 NAX cards ([`kb/metal4-nax/`](./kb/metal4-nax/)), a consolidated dead-end firewall ([`kb/TRAPS.md`](./kb/TRAPS.md)), and the CC0 [`lxe/inference-optimization`](https://github.com/lxe/inference-optimization) corpus automatically classified by Apple Silicon Unified Memory applicability (`NATIVE-METAL4`, `TIER-A (1:1)`, `TIER-B (MSL/NAX)`, with `TIER-C` PCIe/SASS noise hidden by default):
+`kiln` embeds **803 empirical inference optimization cards**—first-party Apple Silicon Metal 4.0 NAX cards ([`kb/metal4-nax/`](./kb/metal4-nax/)), a consolidated dead-end firewall ([`kb/TRAPS.md`](./kb/TRAPS.md)), and the CC0 [`lxe/inference-optimization`](https://github.com/lxe/inference-optimization) corpus automatically classified by Apple Silicon Unified Memory applicability (`NATIVE-METAL4`, `TIER-A (1:1)`, `TIER-B (MSL/NAX)`, with `TIER-C` PCIe/SASS noise hidden by default):
 
 ```sh
 ./zig-out/bin/kiln kb "nax speculative moe" --limit 6

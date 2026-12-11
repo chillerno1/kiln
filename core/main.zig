@@ -7,6 +7,7 @@ const inkling_cli = @import("../engines/inkling/src/main.zig");
 const audio_cli = @import("../engines/audio/src/main.zig");
 const jev_cli = @import("../engines/jev/src/main.zig");
 const clef_cli = @import("../engines/clef/src/main.zig");
+const speech_cli = @import("../engines/speech/src/main.zig");
 
 const privacy_cli = @import("privacy_cli.zig");
 
@@ -21,6 +22,7 @@ const Command = enum {
     audio,
     jev,
     clef,
+    speech,
 };
 
 const help_text =
@@ -45,6 +47,7 @@ const help_text =
     \\             [--codec-precision fast|fp32] [--yue2-quant auto|bf16|q8_0]
     \\             [--jev-model PATH_OR_DIR] [--jev-ctx 8192] [--jev-state-cache 16] [--jev-state-cache-tokens 8192]
     \\             [--clef-model DIR] [--clef-ctx 8192]
+    \\             [--speech on|off] [--speech-models-dir DIR] [--parakeet-dir DIR] [--whisper-dir DIR]
     \\
     \\Dedicated Engine Subcommands (1:1 CLI & Dedicated-Port Server Cutover):
     \\  qwen4      <serve|generate|inspect|profile|bench-batch|bench-hw> [options]
@@ -57,6 +60,8 @@ const help_text =
     \\             Serves Jevos (jevos-v4 / jev-*) zero-generation POST /v1/systemone typed decision model
     \\  clef       <serve|decide|bench> [options]
     \\             Serves Cloudflare Clef (clef-flash / Cloudflare/clef-flash) joint-schema POST /v1/systemone decision model
+    \\  speech     <info|transcribe|verify|bench|serve> [options]
+    \\             Serves Parakeet-TDT-0.6B-v3 & Whisper-large-v3-turbo ASR + GPU Eigen-Gap Diarization
     \\
 ;
 
@@ -89,6 +94,7 @@ fn run(init: std.process.Init) !void {
         .audio => return audio_cli.runWithArgs(init, args[1..]),
         .jev => return jev_cli.runWithArgs(init, args[1..]),
         .clef => return clef_cli.runWithArgs(init, args[1..]),
+        .speech => return speech_cli.runWithArgs(init, args[1..]),
         .kb => return runKb(arena, io, args[2..], out),
         .@"check-privacy" => {
             const ok = try privacy_cli.runCli(arena, io, args[2..], out);
@@ -123,6 +129,8 @@ fn run(init: std.process.Init) !void {
                 "yue2-rs-ftw-4.6b (audio)",
                 "jevos-v4 (jev)",
                 "clef-flash (clef)",
+                "parakeet-tdt-0.6b-v3 (speech)",
+                "whisper-large-v3-turbo (speech)",
             };
 
             try std.json.Stringify.value(.{
@@ -166,6 +174,9 @@ fn run(init: std.process.Init) !void {
                 .loras_dir = envOpt("KILN_LORAS_DIR") orelse "",
                 .jev_model_path = envOpt("KILN_JEV_MODEL"),
                 .clef_model_dir = envOpt("KILN_CLEF_MODEL"),
+                .speech_models_dir = envOpt("KILN_SPEECH_MODELS_DIR") orelse "",
+                .parakeet_dir = envOpt("KILN_PARAKEET_DIR") orelse "",
+                .whisper_dir = envOpt("KILN_WHISPER_DIR") orelse "",
             };
 
             var i: usize = 2;
@@ -231,6 +242,17 @@ fn run(init: std.process.Init) !void {
                     ucfg.clef_model_dir = val;
                 } else if (std.mem.eql(u8, flag, "--clef-ctx")) {
                     ucfg.clef_ctx = try std.fmt.parseInt(u32, val, 10);
+                } else if (std.mem.eql(u8, flag, "--speech")) {
+                    ucfg.speech_enabled = std.ascii.eqlIgnoreCase(val, "on") or std.ascii.eqlIgnoreCase(val, "true") or std.mem.eql(u8, val, "1");
+                } else if (std.mem.eql(u8, flag, "--speech-models-dir")) {
+                    ucfg.speech_models_dir = val;
+                    ucfg.speech_enabled = true;
+                } else if (std.mem.eql(u8, flag, "--parakeet-dir")) {
+                    ucfg.parakeet_dir = val;
+                    ucfg.speech_enabled = true;
+                } else if (std.mem.eql(u8, flag, "--whisper-dir")) {
+                    ucfg.whisper_dir = val;
+                    ucfg.speech_enabled = true;
                 } else return error.UnknownFlag;
             }
 

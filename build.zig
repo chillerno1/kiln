@@ -68,6 +68,18 @@ pub fn build(b: *std.Build) void {
         },
     });
 
+    const speech_metallib = support.addMetal4Library(b, .{
+        .name = "kiln_speech",
+        .root_shader = b.path("engines/speech/shaders/speech.metal"),
+        .include_dirs = &.{
+            b.path("core/metal"),
+            b.path("shaders"),
+            b.path("shaders/include"),
+            b.path("engines/speech/src"),
+            b.path("engines/speech/shaders"),
+        },
+    });
+
     // 2. C ABI translations
     const kiln_abi = b.addTranslateC(.{
         .root_source_file = b.path("core/metal/kiln_abi.h"),
@@ -97,6 +109,12 @@ pub fn build(b: *std.Build) void {
     clef_abi_tc.addIncludePath(b.path("core/metal"));
     const clef_abi = clef_abi_tc.createModule();
 
+    const speech_abi = b.addTranslateC(.{
+        .root_source_file = b.path("engines/speech/src/speech_abi.h"),
+        .target = target,
+        .optimize = optimize,
+    }).createModule();
+
     // 3. Single unified `kiln` executable hosting all engine families
     const exe_mod = support.createMetalModule(
         b,
@@ -109,7 +127,9 @@ pub fn build(b: *std.Build) void {
     exe_mod.addImport("kernel_abi", audio_abi);
     exe_mod.addImport("jev_abi", jev_abi);
     exe_mod.addImport("clef_abi", clef_abi);
+    exe_mod.addImport("speech_abi", speech_abi);
     support.addYue2SamplerCpp(b, exe_mod);
+    support.addSpeechMediaObjc(b, exe_mod);
 
     const exe = b.addExecutable(.{
         .name = "kiln",
@@ -121,6 +141,7 @@ pub fn build(b: *std.Build) void {
     exe.step.dependOn(qwen4_metallib.install_step);
     exe.step.dependOn(jev_metallib.install_step);
     exe.step.dependOn(clef_metallib.install_step);
+    exe.step.dependOn(speech_metallib.install_step);
     b.installArtifact(exe);
 
     const run_step = b.step("run", "Run kiln CLI");
@@ -163,9 +184,12 @@ pub fn build(b: *std.Build) void {
         core_opts.addOption(bool, "run_core", true);
         core_opts.addOption(bool, "run_jev", false);
         core_opts.addOption(bool, "run_clef", false);
+        core_opts.addOption(bool, "run_speech", false);
         const mod = support.createMetalModule(b, target, optimize, false, b.path("kiln.zig"), kiln_abi);
         mod.addImport("jev_abi", jev_abi);
         mod.addImport("clef_abi", clef_abi);
+        mod.addImport("speech_abi", speech_abi);
+        support.addSpeechMediaObjc(b, mod);
         mod.addOptions("test_options", core_opts);
         const run_t = b.addRunArtifact(b.addTest(.{ .name = "test-core", .root_module = mod }));
         run_t.step.dependOn(core_metallib.install_step);
@@ -204,9 +228,12 @@ pub fn build(b: *std.Build) void {
         jev_opts.addOption(bool, "run_core", false);
         jev_opts.addOption(bool, "run_jev", true);
         jev_opts.addOption(bool, "run_clef", false);
+        jev_opts.addOption(bool, "run_speech", false);
         const mod = support.createMetalModule(b, target, optimize, false, b.path("kiln.zig"), kiln_abi);
         mod.addImport("jev_abi", jev_abi);
         mod.addImport("clef_abi", clef_abi);
+        mod.addImport("speech_abi", speech_abi);
+        support.addSpeechMediaObjc(b, mod);
         mod.addOptions("test_options", jev_opts);
         const run_t = b.addRunArtifact(b.addTest(.{ .name = "test-jev", .root_module = mod }));
         run_t.step.dependOn(jev_metallib.install_step);
@@ -223,14 +250,39 @@ pub fn build(b: *std.Build) void {
         clef_opts.addOption(bool, "run_core", false);
         clef_opts.addOption(bool, "run_jev", false);
         clef_opts.addOption(bool, "run_clef", true);
+        clef_opts.addOption(bool, "run_speech", false);
         const mod = support.createMetalModule(b, target, optimize, false, b.path("kiln.zig"), kiln_abi);
         mod.addImport("jev_abi", jev_abi);
         mod.addImport("clef_abi", clef_abi);
+        mod.addImport("speech_abi", speech_abi);
+        support.addSpeechMediaObjc(b, mod);
         mod.addOptions("test_options", clef_opts);
         const run_t = b.addRunArtifact(b.addTest(.{ .name = "test-clef", .root_module = mod }));
         run_t.step.dependOn(clef_metallib.install_step);
         run_t.stdio = .inherit;
         const s = b.step("test-clef", "Run Cloudflare Clef decision engine unit and Metal 4.0 GPU parity tests");
+        s.dependOn(&run_t.step);
+        all_tests.dependOn(s);
+    }
+
+    // 4f. Speech ASR & Diarization test suite (Parakeet-TDT, Whisper-Turbo, AVAssetReader, Eigen-Gap Diarizer)
+    {
+        const speech_opts = b.addOptions();
+        speech_opts.addOptionPath("metallib", speech_metallib.metallib);
+        speech_opts.addOption(bool, "run_core", false);
+        speech_opts.addOption(bool, "run_jev", false);
+        speech_opts.addOption(bool, "run_clef", false);
+        speech_opts.addOption(bool, "run_speech", true);
+        const mod = support.createMetalModule(b, target, optimize, false, b.path("kiln.zig"), kiln_abi);
+        mod.addImport("jev_abi", jev_abi);
+        mod.addImport("clef_abi", clef_abi);
+        mod.addImport("speech_abi", speech_abi);
+        support.addSpeechMediaObjc(b, mod);
+        mod.addOptions("test_options", speech_opts);
+        const run_t = b.addRunArtifact(b.addTest(.{ .name = "test-speech", .root_module = mod }));
+        run_t.step.dependOn(speech_metallib.install_step);
+        run_t.stdio = .inherit;
+        const s = b.step("test-speech", "Run Speech ASR & Diarization unit, AVAssetReader, and Metal 4.0 GPU tests");
         s.dependOn(&run_t.step);
         all_tests.dependOn(s);
     }

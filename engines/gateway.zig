@@ -22,6 +22,8 @@ const jev_engine = @import("jev/src/engine.zig");
 const jev_server = @import("jev/src/server.zig");
 const clef_engine = @import("clef/src/engine.zig");
 const clef_server = @import("clef/src/server.zig");
+const speech_mod = @import("speech/src/main.zig");
+const core_metal = @import("../core/metal/metal.zig");
 
 pub const UnifiedServeConfig = struct {
     host: []const u8 = "127.0.0.1",
@@ -64,6 +66,12 @@ pub const UnifiedServeConfig = struct {
     // Cloudflare Clef (`clef-flash` / `Cloudflare/clef-flash` `/v1/systemone` joint-schema decision model) options
     clef_model_dir: ?[]const u8 = null,
     clef_ctx: u32 = 8192,
+
+    // Speech ASR & Diarization (`parakeet-tdt-0.6b-v3`, `whisper-large-v3-turbo`, `/v1/speech/jobs`, `/v1/audio/transcriptions`)
+    speech_enabled: bool = false,
+    speech_models_dir: []const u8 = "",
+    parakeet_dir: []const u8 = "",
+    whisper_dir: []const u8 = "",
 };
 
 const Qwen4Bundle = struct {
@@ -97,13 +105,23 @@ const ClefBundle = struct {
     srv: clef_server.Server,
 };
 
+const SpeechBundle = struct {
+    metal_ctx: core_metal.MetalCtx,
+    pipe: *speech_mod.pipeline.SpeechPipeline,
+    srv: speech_mod.server.SpeechServer,
+};
+
 pub fn hasAnyConfiguredModels(cfg: UnifiedServeConfig) bool {
     return cfg.qwen4_model_dir != null or
         cfg.inkling_model_dir != null or
         cfg.audio_models_dir.len > 0 or
         cfg.yue2_dir.len > 0 or
         cfg.jev_model_path != null or
-        cfg.clef_model_dir != null;
+        cfg.clef_model_dir != null or
+        cfg.speech_enabled or
+        cfg.speech_models_dir.len > 0 or
+        cfg.parakeet_dir.len > 0 or
+        cfg.whisper_dir.len > 0;
 }
 
 pub fn serveUnified(
@@ -314,13 +332,44 @@ pub fn serveUnified(
         clef_opt = cb;
     }
 
+    var speech_opt: ?*SpeechBundle = null;
+    var speech_metallib_z: ?[:0]u8 = null;
+    defer {
+        if (speech_opt) |sb| {
+            sb.srv.deinit();
+            sb.pipe.deinit();
+            sb.metal_ctx.deinit();
+            allocator.destroy(sb);
+        }
+        if (speech_metallib_z) |p| allocator.free(p);
+    }
+
+    if (cfg.speech_enabled or cfg.speech_models_dir.len > 0 or cfg.parakeet_dir.len > 0 or cfg.whisper_dir.len > 0) {
+        const mlib = try std.fs.path.joinZ(allocator, &.{ exe_dir, "kiln_speech.metallib" });
+        speech_metallib_z = mlib;
+
+        const sb = try allocator.create(SpeechBundle);
+        errdefer allocator.destroy(sb);
+        sb.metal_ctx = try core_metal.MetalCtx.init(mlib);
+        errdefer sb.metal_ctx.deinit();
+        sb.pipe = try speech_mod.pipeline.SpeechPipeline.init(allocator, io, sb.metal_ctx, .{
+            .models_dir = cfg.speech_models_dir,
+            .parakeet_dir = cfg.parakeet_dir,
+            .whisper_dir = cfg.whisper_dir,
+            .titanet_gguf = if (std.c.getenv("KILN_TITANET_GGUF")) |raw| std.mem.span(raw) else "",
+        });
+        errdefer sb.pipe.deinit();
+        sb.srv = speech_mod.server.SpeechServer.init(allocator, io, sb.pipe);
+        speech_opt = sb;
+    }
+
     const address = try std.Io.net.IpAddress.parse(cfg.host, cfg.port);
     var listener = try address.listen(io, .{ .reuse_address = true });
     defer listener.deinit(io);
 
     std.debug.print(
-        "kiln unified gateway listening on {f} (qwen4={any}, inkling={any}, audio={any}, jev={any}, clef={any})\n",
-        .{ listener.socket.address, q4_opt != null, ink_opt != null, audio_opt != null, jev_opt != null, clef_opt != null },
+        "kiln unified gateway listening on {f} (qwen4={any}, inkling={any}, audio={any}, jev={any}, clef={any}, speech={any})\n",
+        .{ listener.socket.address, q4_opt != null, ink_opt != null, audio_opt != null, jev_opt != null, clef_opt != null, speech_opt != null },
     );
 
     const RouterCtx = struct {
@@ -331,6 +380,7 @@ pub fn serveUnified(
         audio: ?*AudioBundle,
         jev: ?*JevBundle,
         clef: ?*ClefBundle,
+        speech: ?*SpeechBundle,
     };
     var rctx: RouterCtx = .{
         .allocator = allocator,
@@ -340,6 +390,7 @@ pub fn serveUnified(
         .audio = audio_opt,
         .jev = jev_opt,
         .clef = clef_opt,
+        .speech = speech_opt,
     };
 
     while (true) {
@@ -373,13 +424,30 @@ fn handleGatewayStream(rctx: anytype, stream: std.Io.net.Stream) void {
         const n = std.c.recv(fd, &tmp, tmp.len, 0);
         if (n <= 0) return;
         raw.appendSlice(alloc, tmp[0..@intCast(n)]) catch return;
-        if (raw.items.len > (96 << 20)) return;
         if (header_end == null) {
             if (std.mem.indexOf(u8, raw.items, "\r\n\r\n")) |pos| {
                 header_end = pos + 4;
                 content_len = parseContentLength(raw.items[0..pos]);
+
+                // Route speech endpoints early before enforcing the 96 MiB RAM buffer limit so multi-GB `.mp4`
+                // video uploads stream straight to disk via `SpeechServer.handleSocket`!
+                const l_end = std.mem.indexOf(u8, raw.items[0..pos], "\r\n") orelse pos;
+                var h_parts = std.mem.tokenizeScalar(u8, raw.items[0..l_end], ' ');
+                _ = h_parts.next();
+                if (h_parts.next()) |tgt| {
+                    const p_only = if (std.mem.indexOfScalar(u8, tgt, '?')) |q| tgt[0..q] else tgt;
+                    if (std.mem.eql(u8, p_only, "/v1/audio/transcriptions") or std.mem.startsWith(u8, p_only, "/v1/speech/")) {
+                        const sb = rctx.speech orelse {
+                            writeSimpleJson(fd, 404, "Not Found", "{\"error\":\"SpeechEngineNotConfigured\"}\n");
+                            return;
+                        };
+                        sb.srv.handleSocket(fd, raw.items);
+                        return;
+                    }
+                }
             }
         }
+        if (raw.items.len > (96 << 20)) return;
         if (header_end) |he| {
             if (raw.items.len >= he + content_len) break;
         }
@@ -417,6 +485,7 @@ fn handleGatewayStream(rctx: anytype, stream: std.Io.net.Stream) void {
             .audio_loaded = rctx.audio != null,
             .jev_loaded = rctx.jev != null,
             .clef_loaded = rctx.clef != null,
+            .speech_loaded = rctx.speech != null,
         }, .{}, &out.writer) catch return;
         out.writer.writeByte('\n') catch return;
         writeJsonBytes(fd, alloc, 200, "OK", out.written());
@@ -559,6 +628,22 @@ fn writeUnifiedModels(rctx: anytype, w: *std.Io.Writer) !void {
                 .name = d.id,
                 .modality = @tagName(d.family),
                 .available = d.available,
+            };
+            n += 1;
+        }
+    }
+    if (rctx.speech) |sb| {
+        const sp_kinds = [_]speech_mod.models.ModelKind{
+            .parakeet_tdt_0_6b_v3,
+            .whisper_large_v3_turbo,
+            .kiln_speech_probe,
+        };
+        for (sp_kinds) |k| {
+            items[n] = .{
+                .id = k.id(),
+                .name = k.id(),
+                .modality = "speech_asr",
+                .available = sb.pipe.isModelAvailable(k),
             };
             n += 1;
         }

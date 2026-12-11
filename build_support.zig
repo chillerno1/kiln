@@ -59,6 +59,18 @@ pub fn addYue2SamplerCpp(b: *std.Build, mod: *std.Build.Module) void {
     });
 }
 
+pub fn addSpeechMediaObjc(b: *std.Build, mod: *std.Build.Module) void {
+    mod.addIncludePath(b.path("engines/speech/src"));
+    mod.addCSourceFile(.{
+        .file = b.path("engines/speech/src/media_bridge.m"),
+        .flags = &.{ "-O3", "-fobjc-arc", "-Wno-deprecated-declarations" },
+    });
+    mod.linkFramework("AVFoundation", .{});
+    mod.linkFramework("CoreMedia", .{});
+    mod.linkFramework("AudioToolbox", .{});
+    mod.linkFramework("Accelerate", .{});
+}
+
 /// Creates a Zig module wired to the unified Objective-C Metal 4.0 bridge (`core/metal/metal_bridge.m`),
 /// `kiln_abi`, `Metal.framework`, and `Foundation.framework`.
 pub fn createMetalModule(
@@ -82,6 +94,7 @@ pub fn createMetalModule(
     mod.addIncludePath(b.path("engines/qwen4/src"));
     mod.addIncludePath(b.path("engines/jev/src"));
     mod.addIncludePath(b.path("engines/clef/src"));
+    mod.addIncludePath(b.path("engines/speech/src"));
     mod.addCSourceFile(.{
         .file = b.path("core/metal/metal_bridge.m"),
         .flags = &.{ "-O3", "-fobjc-arc", "-Wno-deprecated-declarations" },

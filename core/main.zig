@@ -214,6 +214,10 @@ fn run(init: std.process.Init) !void {
                     ucfg.qwen4_top_p = try std.fmt.parseFloat(f32, val);
                 } else if (std.mem.eql(u8, flag, "--qwen4-top-k")) {
                     ucfg.qwen4_top_k = try std.fmt.parseInt(u32, val, 10);
+                } else if (std.mem.eql(u8, flag, "--qwen4-presence-penalty")) {
+                    ucfg.qwen4_presence_penalty = try std.fmt.parseFloat(f32, val);
+                } else if (std.mem.eql(u8, flag, "--qwen4-effort")) {
+                    ucfg.qwen4_effort = qwen4_cli.tokenizer.ReasoningEffort.fromString(val) orelse return error.InvalidReasoningEffort;
                 } else if (std.mem.eql(u8, flag, "--inkling-model")) {
                     ucfg.inkling_model_dir = val;
                 } else if (std.mem.eql(u8, flag, "--inkling-ctx")) {

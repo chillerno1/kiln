@@ -30,11 +30,19 @@ pub const ReasoningEffort = enum {
         };
     }
 
-    pub fn fromString(s: []const u8) ?ReasoningEffort {
-        if (std.mem.eql(u8, s, "off") or std.mem.eql(u8, s, "none")) return .off;
-        if (std.mem.eql(u8, s, "low")) return .low;
-        if (std.mem.eql(u8, s, "high") or std.mem.eql(u8, s, "medium")) return .high;
-        if (std.mem.eql(u8, s, "xhigh")) return .xhigh;
+    pub fn fromString(s_raw: []const u8) ?ReasoningEffort {
+        const s = std.mem.trim(u8, s_raw, " \t\r\n");
+        if (std.ascii.eqlIgnoreCase(s, "off") or
+            std.ascii.eqlIgnoreCase(s, "none") or
+            std.ascii.eqlIgnoreCase(s, "disabled") or
+            std.ascii.eqlIgnoreCase(s, "false") or
+            std.mem.eql(u8, s, "0")) return .off;
+        if (std.ascii.eqlIgnoreCase(s, "low") or
+            std.ascii.eqlIgnoreCase(s, "minimal")) return .low;
+        if (std.ascii.eqlIgnoreCase(s, "high") or
+            std.ascii.eqlIgnoreCase(s, "medium")) return .high;
+        if (std.ascii.eqlIgnoreCase(s, "xhigh") or
+            std.ascii.eqlIgnoreCase(s, "max")) return .xhigh;
         return null;
     }
 };
@@ -50,6 +58,7 @@ pub const ChatMessage = struct {
     content: []const u8,
     reasoning_content: ?[]const u8 = null,
     tool_calls: []const ToolCall = &.{},
+    tool_call_id: ?[]const u8 = null,
 };
 
 const CharClass = enum(u3) {
@@ -662,7 +671,10 @@ pub const Tokenizer = struct {
         }
         try self.appendEncodedSegment(allocator, "<|im_end|>\n", true, &out);
 
-        for (messages) |m| {
+        const ordered_msgs = try reorderToolResults(allocator, messages);
+        defer allocator.free(ordered_msgs);
+
+        for (ordered_msgs) |m| {
             const role = if (std.mem.eql(u8, m.role, "developer")) "system" else m.role;
             if (std.mem.eql(u8, role, "system")) {
                 try self.appendEncodedSegment(allocator, "<|im_start|>system\n", true, &out);
@@ -729,9 +741,7 @@ pub const Tokenizer = struct {
                         if (kv.value_ptr.* == .string) {
                             try body.appendSlice(allocator, kv.value_ptr.*.string);
                         } else {
-                            const ser = try std.json.Stringify.valueAlloc(allocator, kv.value_ptr.*, .{});
-                            defer allocator.free(ser);
-                            try body.appendSlice(allocator, ser);
+                            try appendPythonJsonValue(allocator, &body, kv.value_ptr.*);
                         }
                         try body.appendSlice(allocator, "\n</parameter>\n");
                     }
@@ -740,6 +750,94 @@ pub const Tokenizer = struct {
         }
         try body.appendSlice(allocator, "</function>\n");
         return body.toOwnedSlice(allocator);
+    }
+
+    /// Reorders each run of consecutive `tool` messages to match the preceding `assistant.tool_calls`
+    /// order via `tool_call_id == tool_calls[].id` (`encoding_qwen4.py:_reorder_tool_results` parity).
+    /// Leaves any run with missing/unmatched IDs untouched.
+    pub fn reorderToolResults(allocator: Allocator, messages: []const ChatMessage) ![]ChatMessage {
+        const out = try allocator.alloc(ChatMessage, messages.len);
+        errdefer allocator.free(out);
+
+        var last_tcs: []const ToolCall = &.{};
+        var i: usize = 0;
+        while (i < messages.len) {
+            const m = messages[i];
+            if (std.mem.eql(u8, m.role, "assistant")) {
+                last_tcs = m.tool_calls;
+                out[i] = m;
+                i += 1;
+                continue;
+            }
+            if (!std.mem.eql(u8, m.role, "tool")) {
+                out[i] = m;
+                i += 1;
+                continue;
+            }
+
+            const run_start = i;
+            while (i < messages.len and std.mem.eql(u8, messages[i].role, "tool")) : (i += 1) {}
+            const run_len = i - run_start;
+            if (run_len <= 1 or last_tcs.len == 0) {
+                @memcpy(out[run_start..i], messages[run_start..i]);
+                continue;
+            }
+
+            const Entry = struct {
+                pos: usize,
+                off: usize,
+                msg: ChatMessage,
+            };
+            var entries = try allocator.alloc(Entry, run_len);
+            defer allocator.free(entries);
+
+            var unresolved = false;
+            for (0..run_len) |off| {
+                const tm = messages[run_start + off];
+                const cid = tm.tool_call_id orelse "";
+                if (cid.len == 0) {
+                    unresolved = true;
+                    break;
+                }
+                var matched_pos: ?usize = null;
+                for (last_tcs, 0..) |tc, idx| {
+                    if (tc.id.len == 0) continue;
+                    // Retain first occurrence of duplicate IDs (`encoding_qwen4.py:501`)
+                    var dup_earlier = false;
+                    for (last_tcs[0..idx]) |prev_tc| {
+                        if (std.mem.eql(u8, prev_tc.id, tc.id)) {
+                            dup_earlier = true;
+                            break;
+                        }
+                    }
+                    if (!dup_earlier and std.mem.eql(u8, tc.id, cid)) {
+                        matched_pos = idx;
+                        break;
+                    }
+                }
+                if (matched_pos) |mp| {
+                    entries[off] = .{ .pos = mp, .off = off, .msg = tm };
+                } else {
+                    unresolved = true;
+                    break;
+                }
+            }
+
+            if (unresolved) {
+                @memcpy(out[run_start..i], messages[run_start..i]);
+            } else {
+                std.mem.sort(Entry, entries, {}, struct {
+                    fn less(_: void, a: Entry, b: Entry) bool {
+                        if (a.pos != b.pos) return a.pos < b.pos;
+                        return a.off < b.off;
+                    }
+                }.less);
+                for (entries, 0..) |e, off| {
+                    out[run_start + off] = e.msg;
+                }
+            }
+        }
+        return out;
     }
 
     pub fn formatChatPrompt(allocator: Allocator, messages: []const ChatMessage, add_generation_prompt: bool) ![]u8 {
@@ -758,6 +856,102 @@ pub const Tokenizer = struct {
         return out.toOwnedSlice(allocator);
     }
 };
+
+/// Serializes `std.json.Value` with Python `json.dumps(..., ensure_ascii=False)` spacing (`", "` and `": "`)
+/// so `# Tools` schemas and tool-call JSON payloads produce bit-identical tokens & PLE 3-gram hashes to `encoding_qwen4.py`.
+pub fn formatPythonJsonAlloc(allocator: Allocator, val: std.json.Value) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try appendPythonJsonValue(allocator, &out, val);
+    return out.toOwnedSlice(allocator);
+}
+
+pub fn appendPythonJsonString(allocator: Allocator, out: *std.ArrayList(u8), s: []const u8) !void {
+    try out.append(allocator, '"');
+    for (s) |ch| {
+        switch (ch) {
+            '"' => try out.appendSlice(allocator, "\\\""),
+            '\\' => try out.appendSlice(allocator, "\\\\"),
+            0x08 => try out.appendSlice(allocator, "\\b"),
+            0x0C => try out.appendSlice(allocator, "\\f"),
+            '\n' => try out.appendSlice(allocator, "\\n"),
+            '\r' => try out.appendSlice(allocator, "\\r"),
+            '\t' => try out.appendSlice(allocator, "\\t"),
+            0x00...0x07, 0x0B, 0x0E...0x1F => {
+                var hex: [6]u8 = undefined;
+                _ = try std.fmt.bufPrint(&hex, "\\u{x:0>4}", .{ch});
+                try out.appendSlice(allocator, &hex);
+            },
+            else => try out.append(allocator, ch),
+        }
+    }
+    try out.append(allocator, '"');
+}
+
+pub fn appendPythonJsonValue(allocator: Allocator, out: *std.ArrayList(u8), val: std.json.Value) !void {
+    switch (val) {
+        .null => try out.appendSlice(allocator, "null"),
+        .bool => |b| try out.appendSlice(allocator, if (b) "true" else "false"),
+        .integer => |n| {
+            var buf: [32]u8 = undefined;
+            try out.appendSlice(allocator, try std.fmt.bufPrint(&buf, "{d}", .{n}));
+        },
+        .float => |f| {
+            var buf: [64]u8 = undefined;
+            try out.appendSlice(allocator, try std.fmt.bufPrint(&buf, "{d}", .{f}));
+        },
+        .number_string => |ns| try out.appendSlice(allocator, ns),
+        .string => |s| try appendPythonJsonString(allocator, out, s),
+        .array => |arr| {
+            try out.append(allocator, '[');
+            for (arr.items, 0..) |item, idx| {
+                if (idx > 0) try out.appendSlice(allocator, ", ");
+                try appendPythonJsonValue(allocator, out, item);
+            }
+            try out.append(allocator, ']');
+        },
+        .object => |obj| {
+            try out.append(allocator, '{');
+            var it = obj.iterator();
+            var idx: usize = 0;
+            while (it.next()) |kv| : (idx += 1) {
+                if (idx > 0) try out.appendSlice(allocator, ", ");
+                try appendPythonJsonString(allocator, out, kv.key_ptr.*);
+                try out.appendSlice(allocator, ": ");
+                try appendPythonJsonValue(allocator, out, kv.value_ptr.*);
+            }
+            try out.append(allocator, '}');
+        },
+    }
+}
+
+test "Python JSON dumps parity and tool result reordering" {
+    const allocator = std.testing.allocator;
+    const raw = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"limit\":{\"type\":[\"integer\",\"null\"]}},\"required\":[\"path\"]}";
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, raw, .{});
+    defer parsed.deinit();
+    const py_json = try formatPythonJsonAlloc(allocator, parsed.value);
+    defer allocator.free(py_json);
+    try std.testing.expectEqualStrings(
+        "{\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"limit\": {\"type\": [\"integer\", \"null\"]}}, \"required\": [\"path\"]}",
+        py_json,
+    );
+
+    const tcs = [_]ToolCall{
+        .{ .id = "call_alpha", .name = "read", .arguments_json = "{}" },
+        .{ .id = "call_beta", .name = "read", .arguments_json = "{}" },
+    };
+    const msgs = [_]ChatMessage{
+        .{ .role = "user", .content = "hi" },
+        .{ .role = "assistant", .content = "", .tool_calls = &tcs },
+        .{ .role = "tool", .content = "BETA", .tool_call_id = "call_beta" },
+        .{ .role = "tool", .content = "ALPHA", .tool_call_id = "call_alpha" },
+    };
+    const reordered = try Tokenizer.reorderToolResults(allocator, &msgs);
+    defer allocator.free(reordered);
+    try std.testing.expectEqualStrings("ALPHA", reordered[2].content);
+    try std.testing.expectEqualStrings("BETA", reordered[3].content);
+}
 
 extern "c" fn getenv(name: [*:0]const u8) ?[*:0]const u8;
 

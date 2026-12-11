@@ -17,10 +17,11 @@ pub const ServerConfig = struct {
     spec_mode: spec_mod.SpecMode = .off,
     spec_depth: ?u32 = null,
     prefix_cache_entries: usize = 8,
-    default_temperature: f32 = 0.6,
+    default_temperature: f32 = 1.0,
     default_top_p: f32 = 0.95,
     default_top_k: u32 = 20,
     default_presence_penalty: f32 = 0.0,
+    default_effort: tokenizer.ReasoningEffort = .low,
 };
 
 pub const FinishReason = enum {
@@ -862,11 +863,12 @@ pub const Server = struct {
                 const d_want: u32 = @min(req.ctrl.nextDepth(), if (rem > 1) rem - 1 else 0);
                 var emitted: [engine_mod.max_spec_verify]u32 = undefined;
                 const use_sample = !sampler_mod.Sampler.isGreedy(req.params);
-                const recent_start = if (req.all_toks.items.len > 64) req.all_toks.items.len - 64 else 0;
+                const pen_win: usize = 1024;
+                const recent_start = if (req.out_tokens.items.len > pen_win) req.out_tokens.items.len - pen_win else 0;
                 const sample_ctx: ?engine_mod.SpecSampleCtx = if (use_sample) .{
                     .sampler = &req.sampler,
                     .params = req.params,
-                    .recent_tokens = req.all_toks.items[recent_start..],
+                    .recent_tokens = req.out_tokens.items[recent_start..],
                 } else null;
                 const spec_res = (if (self.cfg.spec_mode == .dflash2)
                     self.eng.decodeSpecDFlash2StepEx(req.slot_id, req.cur_tok, d_want, sample_ctx, &emitted)
@@ -930,8 +932,9 @@ pub const Server = struct {
                     const req = batch_reqs[row];
                     const use_sample = !sampler_mod.Sampler.isGreedy(req.params);
                     const t: u32 = if (use_sample) blk: {
-                        const recent_start = if (req.all_toks.items.len > 64) req.all_toks.items.len - 64 else 0;
-                        break :blk req.sampler.sample(self.eng.logitsRowBf16(row), req.params, req.all_toks.items[recent_start..]);
+                        const pen_win: usize = 1024;
+                        const recent_start = if (req.out_tokens.items.len > pen_win) req.out_tokens.items.len - pen_win else 0;
+                        break :blk req.sampler.sample(self.eng.logitsRowBf16(row), req.params, req.out_tokens.items[recent_start..]);
                     } else next_toks[row];
 
                     var done_reason: FinishReason = .none;
@@ -1033,10 +1036,10 @@ pub const Server = struct {
                 req.releaseSide(true);
                 return;
             };
-            first_tok = if (use_sample) blk: {
-                const recent_start = if (prompt.len > 64) prompt.len - 64 else 0;
-                break :blk req.sampler.sample(self.eng.logitsRowBf16(0), req.params, prompt[recent_start..]);
-            } else pf.next_token;
+            first_tok = if (use_sample)
+                req.sampler.sample(self.eng.logitsRowBf16(0), req.params, &.{})
+            else
+                pf.next_token;
 
             if (self.cfg.prefix_cache_entries > 0 and prompt.len >= 16) {
                 const rem_chunk = suffix.len % self.eng.cfg.prefill_chunk;
@@ -1322,7 +1325,8 @@ pub const Server = struct {
             }
         }
 
-        var max_tokens: u32 = 512;
+        // Default uncapped up to remaining context capacity (`admitRequest` clamps to `max_seq_len - prompt_len - 1`)
+        var max_tokens: u32 = self.eng.cfg.max_seq_len;
         if (obj.get("max_completion_tokens") orelse obj.get("max_tokens")) |mt| {
             if (mt == .integer and mt.integer > 0) max_tokens = @intCast(@min(mt.integer, @as(i64, self.eng.cfg.max_seq_len)));
         }
@@ -1344,19 +1348,8 @@ pub const Server = struct {
             if (sv == .integer and sv.integer > 0) params.seed = @intCast(sv.integer);
         }
 
-        // Reasoning effort (`reasoning_effort`, top-level `enable_thinking`, or `chat_template_kwargs.enable_thinking`)
-        var effort: tokenizer.ReasoningEffort = .off;
-        if (obj.get("reasoning_effort")) |ev| {
-            if (ev == .string) effort = tokenizer.ReasoningEffort.fromString(ev.string) orelse .off;
-        } else if (obj.get("enable_thinking")) |et| {
-            if (et == .bool) effort = if (et.bool) .high else .off;
-        } else if (obj.get("chat_template_kwargs")) |ctk| {
-            if (ctk == .object) {
-                if (ctk.object.get("enable_thinking")) |et| {
-                    if (et == .bool) effort = if (et.bool) .high else .off;
-                }
-            }
-        }
+        // Reasoning effort (`encoding_qwen4.py` parity: defaults to `cfg.default_effort` when omitted)
+        const effort: tokenizer.ReasoningEffort = parseRequestEffort(obj, self.cfg.default_effort);
 
         // Encode prompt tokens (chat messages + optional OpenAI tools, or raw completion prompt)
         var tool_string_params: std.ArrayList(ToolStringParam) = .empty;
@@ -1370,19 +1363,24 @@ pub const Server = struct {
                 return;
             }
 
-            // Normalize optional OpenAI `tools` definitions into compact JSON lines & collect declared string params
+            // Normalize optional OpenAI `tools` definitions into `encoding_qwen4.py` Python-spaced JSON lines & collect string params
             var tools_json: std.ArrayList([]const u8) = .empty;
             if (obj.get("tools")) |tv| {
                 if (tv == .array) {
                     for (tv.array.items) |titem| {
                         if (titem != .object) continue;
+                        const has_type_fn = if (titem.object.get("type")) |tp| (tp == .string and std.mem.eql(u8, tp.string, "function") and titem.object.get("function") != null) else false;
                         const fn_obj_val = titem.object.get("function") orelse titem;
                         try collectStringParams(alloc, fn_obj_val, &tool_string_params);
-                        var wrapped: std.ArrayList(u8) = .empty;
-                        try wrapped.appendSlice(alloc, "{\"type\":\"function\",\"function\":");
-                        try wrapped.appendSlice(alloc, try std.json.Stringify.valueAlloc(alloc, fn_obj_val, .{}));
-                        try wrapped.append(alloc, '}');
-                        try tools_json.append(alloc, wrapped.items);
+                        if (has_type_fn) {
+                            try tools_json.append(alloc, try tokenizer.formatPythonJsonAlloc(alloc, titem));
+                        } else {
+                            var wrapped: std.ArrayList(u8) = .empty;
+                            try wrapped.appendSlice(alloc, "{\"type\": \"function\", \"function\": ");
+                            try tokenizer.appendPythonJsonValue(alloc, &wrapped, fn_obj_val);
+                            try wrapped.append(alloc, '}');
+                            try tools_json.append(alloc, wrapped.items);
+                        }
                     }
                 }
             }
@@ -1394,6 +1392,8 @@ pub const Server = struct {
                 const content_txt = try extractMessageContent(alloc, item.object.get("content"));
                 const rc_val = item.object.get("reasoning_content") orelse item.object.get("reasoning");
                 const rc: ?[]const u8 = if (rc_val) |rcv| (if (rcv == .string) rcv.string else null) else null;
+                const tc_id_val = item.object.get("tool_call_id") orelse item.object.get("id");
+                const msg_tc_id: ?[]const u8 = if (tc_id_val) |iv| (if (iv == .string) iv.string else null) else null;
 
                 var msg_tcs: std.ArrayList(tokenizer.ToolCall) = .empty;
                 if (item.object.get("tool_calls")) |tcv| {
@@ -1406,7 +1406,7 @@ pub const Server = struct {
                                     const fname = if (fv.object.get("name")) |nv| (if (nv == .string) nv.string else "") else "";
                                     const fargs: []const u8 = if (fv.object.get("arguments")) |av| switch (av) {
                                         .string => |s| s,
-                                        else => try std.json.Stringify.valueAlloc(alloc, av, .{}),
+                                        else => try tokenizer.formatPythonJsonAlloc(alloc, av),
                                     } else "{}";
                                     if (fname.len > 0) {
                                         try msg_tcs.append(alloc, .{ .id = tc_id, .name = fname, .arguments_json = fargs });
@@ -1422,6 +1422,7 @@ pub const Server = struct {
                     .content = content_txt,
                     .reasoning_content = rc,
                     .tool_calls = msg_tcs.items,
+                    .tool_call_id = msg_tc_id,
                 });
             }
             break :blk try self.tok.encodeChatWithTools(self.allocator, msgs.items, tools_json.items, effort, true);
@@ -1898,6 +1899,113 @@ fn formatSseFinal(
     try out.appendSlice(alloc, "}\n\n");
 }
 
+fn parseRequestEffort(obj: std.json.ObjectMap, default_effort: tokenizer.ReasoningEffort) tokenizer.ReasoningEffort {
+    var enable_opt: ?bool = null;
+    var effort_opt: ?tokenizer.ReasoningEffort = null;
+
+    if (obj.get("enable_thinking")) |et| {
+        if (et == .bool) enable_opt = et.bool;
+    }
+    if (obj.get("reasoning_effort")) |ev| {
+        if (ev == .string) effort_opt = tokenizer.ReasoningEffort.fromString(ev.string);
+    }
+    if (obj.get("chat_template_kwargs")) |ctk| {
+        if (ctk == .object) {
+            if (enable_opt == null) {
+                if (ctk.object.get("enable_thinking")) |et| {
+                    if (et == .bool) enable_opt = et.bool;
+                }
+            }
+            if (effort_opt == null) {
+                if (ctk.object.get("reasoning_effort")) |ev| {
+                    if (ev == .string) effort_opt = tokenizer.ReasoningEffort.fromString(ev.string);
+                }
+            }
+        }
+    }
+    if (effort_opt == null and enable_opt == null) {
+        if (obj.get("thinking")) |th| {
+            if (th == .bool) {
+                enable_opt = th.bool;
+            } else if (th == .object) {
+                if (th.object.get("type")) |tp| {
+                    if (tp == .string) {
+                        if (std.ascii.eqlIgnoreCase(tp.string, "disabled") or std.ascii.eqlIgnoreCase(tp.string, "off")) {
+                            return .off;
+                        }
+                    }
+                }
+                if (th.object.get("budget_tokens")) |bt| {
+                    if (bt == .integer) {
+                        if (bt.integer <= 0) return .off;
+                        if (bt.integer <= 2048) return .low;
+                        if (bt.integer <= 16384) return .high;
+                        return .xhigh;
+                    }
+                }
+                enable_opt = true;
+            }
+        }
+    }
+
+    if (enable_opt) |en| {
+        if (!en) return .off;
+        if (effort_opt) |ef| return if (ef == .off) default_effort else ef;
+        return if (default_effort == .off) .high else default_effort;
+    }
+    return effort_opt orelse default_effort;
+}
+
+fn isSchemaStringType(schema_val: std.json.Value) bool {
+    if (schema_val != .object) return false;
+    const schema = schema_val.object;
+
+    if (schema.get("type")) |tv| {
+        switch (tv) {
+            .string => |s| return std.ascii.eqlIgnoreCase(s, "string"),
+            .array => |arr| {
+                for (arr.items) |item| {
+                    if (item == .string and !std.ascii.eqlIgnoreCase(item.string, "null")) {
+                        return std.ascii.eqlIgnoreCase(item.string, "string");
+                    }
+                }
+                return false;
+            },
+            else => {},
+        }
+    }
+
+    inline for (.{ "anyOf", "oneOf" }) |ukey| {
+        if (schema.get(ukey)) |uval| {
+            if (uval == .array) {
+                for (uval.array.items) |choice| {
+                    if (choice == .object) {
+                        if (choice.object.get("type")) |ct| {
+                            if (ct == .string and std.ascii.eqlIgnoreCase(ct.string, "null")) continue;
+                        }
+                        if (isSchemaStringType(choice)) return true;
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+
+    if (schema.get("enum")) |eval| {
+        if (eval == .array) {
+            var saw_non_null = false;
+            for (eval.array.items) |ev| {
+                if (ev == .null) continue;
+                if (ev != .string) return false;
+                saw_non_null = true;
+            }
+            if (saw_non_null) return true;
+        }
+    }
+
+    return false;
+}
+
 fn collectStringParams(alloc: std.mem.Allocator, fn_val: std.json.Value, out: *std.ArrayList(ToolStringParam)) !void {
     if (fn_val != .object) return;
     const name_val = fn_val.object.get("name") orelse return;
@@ -1908,9 +2016,7 @@ fn collectStringParams(alloc: std.mem.Allocator, fn_val: std.json.Value, out: *s
     if (props_val != .object) return;
     var it = props_val.object.iterator();
     while (it.next()) |kv| {
-        if (kv.value_ptr.* != .object) continue;
-        const type_val = kv.value_ptr.*.object.get("type") orelse continue;
-        if (type_val == .string and std.mem.eql(u8, type_val.string, "string")) {
+        if (isSchemaStringType(kv.value_ptr.*)) {
             try out.append(alloc, .{
                 .tool_name = name_val.string,
                 .param_name = kv.key_ptr.*,
@@ -2161,4 +2267,41 @@ test "QwenToolDeltaStreamer incremental tool_calls streaming parity & max_tokens
     try std.testing.expectEqualStrings("write", inc.name);
     // Streamed partial JSON must NOT parse as complete JSON object (`finish_reason: "length"` safety)
     try std.testing.expectError(error.UnexpectedEndOfInput, std.json.parseFromSlice(std.json.Value, a, trunc_args.items, .{}));
+}
+
+test "parseRequestEffort and isSchemaStringType match encoding_qwen4.py and qwen4_detector.py" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Omitted reasoning_effort defaults to server default (.high) instead of forcing .off
+    const p_empty = try std.json.parseFromSlice(std.json.Value, a, "{\"messages\":[]}", .{});
+    try std.testing.expectEqual(tokenizer.ReasoningEffort.high, parseRequestEffort(p_empty.value.object, .high));
+    try std.testing.expectEqual(tokenizer.ReasoningEffort.low, parseRequestEffort(p_empty.value.object, .low));
+
+    // OpenAI / pi / Anthropic aliases
+    const p_min = try std.json.parseFromSlice(std.json.Value, a, "{\"reasoning_effort\":\"minimal\"}", .{});
+    try std.testing.expectEqual(tokenizer.ReasoningEffort.low, parseRequestEffort(p_min.value.object, .high));
+    const p_max = try std.json.parseFromSlice(std.json.Value, a, "{\"reasoning_effort\":\"max\"}", .{});
+    try std.testing.expectEqual(tokenizer.ReasoningEffort.xhigh, parseRequestEffort(p_max.value.object, .low));
+    const p_ctk = try std.json.parseFromSlice(std.json.Value, a, "{\"chat_template_kwargs\":{\"reasoning_effort\":\"low\"}}", .{});
+    try std.testing.expectEqual(tokenizer.ReasoningEffort.low, parseRequestEffort(p_ctk.value.object, .high));
+    const p_dis = try std.json.parseFromSlice(std.json.Value, a, "{\"thinking\":{\"type\":\"disabled\"}}", .{});
+    try std.testing.expectEqual(tokenizer.ReasoningEffort.off, parseRequestEffort(p_dis.value.object, .high));
+
+    // Union / nullable / enum string schema detection (`qwen4_detector.py:_schema_type` parity)
+    const fn_schema = try std.json.parseFromSlice(
+        std.json.Value,
+        a,
+        "{\"name\":\"edit\",\"parameters\":{\"type\":\"object\",\"properties\":{" ++
+            "\"oldText\":{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"null\"}]}," ++
+            "\"glob\":{\"type\":[\"null\",\"string\"]}," ++
+            "\"mode\":{\"enum\":[\"fast\",\"exact\"]}," ++
+            "\"limit\":{\"type\":[\"integer\",\"null\"]}" ++
+            "}}}",
+        .{},
+    );
+    var sp: std.ArrayList(ToolStringParam) = .empty;
+    try collectStringParams(a, fn_schema.value, &sp);
+    try std.testing.expectEqual(@as(usize, 3), sp.items.len);
 }

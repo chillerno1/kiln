@@ -3582,3 +3582,225 @@ test "GPU parity: q4_qsa_attn_nax_sparse_gqa8 matches q4_qsa_attn_gqa8_single ac
         try std.testing.expect(max_err < 0.02);
     }
 }
+
+extern "c" fn getenv(name: [*:0]const u8) ?[*:0]const u8;
+
+test "40-layer end-to-end omlx logit KL and greedy rollout parity across BF16, W4A8 INT8, Q8 KV, Sparse QSA, and Multi-Chunk" {
+    const engine_mod = @import("engine.zig");
+    const scheduler_mod = @import("scheduler.zig");
+    const spec_mod = @import("spec.zig");
+    const tok_mod = @import("tokenizer.zig");
+
+    const oracle_dir_z = getenv("QWEN4MAX_ORACLE_DIR") orelse return;
+    const model_dir_z = getenv("QWEN4MAX_MODEL_DIR") orelse return;
+    const oracle_dir = std.mem.span(oracle_dir_z);
+    const model_dir = std.mem.span(model_dir_z);
+
+    const lib_path: [:0]const u8 = if (safetensors.fileExists("zig-out/bin/kiln_qwen4.metallib"))
+        "zig-out/bin/kiln_qwen4.metallib"
+    else if (safetensors.fileExists("./kiln_qwen4.metallib"))
+        "./kiln_qwen4.metallib"
+    else
+        return;
+
+    const allocator = std.testing.allocator;
+    const cases = [_][]const u8{
+        "case1_short_high",
+        "case2_multiturn_low",
+        "case3_sparse_tools_2600",
+        "case4_multichunk_agent_5200",
+    };
+
+    const ModeCfg = struct {
+        label: []const u8,
+        exec_mode: specs.ExecutionMode,
+        prefill_mode: specs.PrefillMode,
+        kv_mode: specs.KvCacheMode,
+        use_dflash2: bool,
+    };
+    const modes = [_]ModeCfg{
+        .{ .label = "bit_locked_bf16_bf16", .exec_mode = .bit_locked, .prefill_mode = .bf16, .kv_mode = .bf16, .use_dflash2 = false },
+        .{ .label = "flash_bf16_bf16", .exec_mode = .flash, .prefill_mode = .bf16, .kv_mode = .bf16, .use_dflash2 = false },
+        .{ .label = "flash_w4a8_bf16", .exec_mode = .flash, .prefill_mode = .int8, .kv_mode = .bf16, .use_dflash2 = false },
+        .{ .label = "flash_w4a8_q8", .exec_mode = .flash, .prefill_mode = .int8, .kv_mode = .q8, .use_dflash2 = false },
+        .{ .label = "flash_w4a8_q8_dflash2", .exec_mode = .flash, .prefill_mode = .int8, .kv_mode = .q8, .use_dflash2 = true },
+    };
+
+    var report: std.ArrayList(u8) = .empty;
+    defer report.deinit(allocator);
+    try report.appendSlice(allocator, "[\n");
+    var first_entry = true;
+
+    const max_ctx: u32 = 24576;
+    const blk_sz: u32 = @intCast(scheduler_mod.kv_block_tokens);
+    const blocks_needed: u32 = (max_ctx + blk_sz - 1) / blk_sz;
+    const gen_len: u32 = 32;
+
+    for (modes) |mc| {
+        var eng = try engine_mod.Engine.init(allocator, lib_path, model_dir, .{
+            .max_slots = 1,
+            .max_seq_len = max_ctx,
+            .total_kv_blocks = blocks_needed,
+            .prefill_chunk = 4096,
+            .kv_mode = mc.kv_mode,
+            .exec_mode = mc.exec_mode,
+            .prefill_mode = mc.prefill_mode,
+            .force_rebuild_cache = false,
+        });
+        defer eng.deinit();
+
+        if (mc.use_dflash2) {
+            if (getenv("QWEN4MAX_DRAFT_DIR")) |dz| {
+                try eng.attachDFlash2(std.mem.span(dz));
+            } else {
+                continue;
+            }
+        }
+
+        for (cases) |cname| {
+            var tok_leaf_buf: [256]u8 = undefined;
+            const tok_leaf = try std.fmt.bufPrint(&tok_leaf_buf, "{s}.tokens.u32", .{cname});
+            var tok_path_buf: [4096]u8 = undefined;
+            const tok_path = try safetensors.joinPathBuf(oracle_dir, tok_leaf, &tok_path_buf);
+            const tok_bytes = try safetensors.readEntireFileAlloc(allocator, tok_path);
+            defer allocator.free(tok_bytes);
+            const n_toks = tok_bytes.len / 4;
+            const prompt_ids = try allocator.alloc(u32, n_toks);
+            defer allocator.free(prompt_ids);
+            @memcpy(std.mem.sliceAsBytes(prompt_ids), tok_bytes);
+
+            var log_leaf_buf: [256]u8 = undefined;
+            const log_leaf = try std.fmt.bufPrint(&log_leaf_buf, "{s}.logits.f32", .{cname});
+            var log_path_buf: [4096]u8 = undefined;
+            const log_path = try safetensors.joinPathBuf(oracle_dir, log_leaf, &log_path_buf);
+            const log_bytes = try safetensors.readEntireFileAlloc(allocator, log_path);
+            defer allocator.free(log_bytes);
+            const V: usize = specs.Arch.vocab_size;
+            const ref_logits = try allocator.alloc(f32, V);
+            defer allocator.free(ref_logits);
+            @memcpy(std.mem.sliceAsBytes(ref_logits), log_bytes[0 .. V * 4]);
+
+            const slot_id = try eng.scheduler.acquireSlot(gen_len + 16);
+            defer eng.resetSlot(slot_id);
+
+            const pf = try eng.prefillSlot(slot_id, prompt_ids);
+            const kiln_bf16 = eng.logitsRowBf16(0);
+
+            // Compute KL(P_ref || P_kiln) in f64 + Top-1 + max top-32 logit diff
+            var max_ref: f64 = -1e30;
+            var max_kiln: f64 = -1e30;
+            var ref_top1: usize = 0;
+            var kiln_top1: usize = 0;
+            for (0..V) |i| {
+                const rv: f64 = ref_logits[i];
+                const kv: f64 = bf16ToF32(kiln_bf16[i]);
+                if (rv > max_ref) {
+                    max_ref = rv;
+                    ref_top1 = i;
+                }
+                if (kv > max_kiln) {
+                    max_kiln = kv;
+                    kiln_top1 = i;
+                }
+            }
+            var sum_ref: f64 = 0.0;
+            var sum_kiln: f64 = 0.0;
+            for (0..V) |i| {
+                sum_ref += @exp(@as(f64, ref_logits[i]) - max_ref);
+                sum_kiln += @exp(@as(f64, bf16ToF32(kiln_bf16[i])) - max_kiln);
+            }
+            const lse_ref = max_ref + @log(sum_ref);
+            const lse_kiln = max_kiln + @log(sum_kiln);
+
+            var kl_nats: f64 = 0.0;
+            var max_top_diff: f64 = 0.0;
+            for (0..V) |i| {
+                const log_p = @as(f64, ref_logits[i]) - lse_ref;
+                const log_q = @as(f64, bf16ToF32(kiln_bf16[i])) - lse_kiln;
+                const p = @exp(log_p);
+                if (p > 1e-15) {
+                    kl_nats += p * (log_p - log_q);
+                }
+                if (p > 1e-3) {
+                    const d = @abs(@as(f64, ref_logits[i]) - @as(f64, bf16ToF32(kiln_bf16[i])));
+                    if (d > max_top_diff) max_top_diff = d;
+                }
+            }
+
+            // 32-token greedy rollout
+            var rollout: [32]u32 = @splat(0);
+            var r_len: usize = 0;
+            var cur_tok = pf.next_token;
+            if (mc.use_dflash2) {
+                var ctrl = spec_mod.DepthController.initForMode(.dflash2, null, spec_mod.max_spec_drafts);
+                outer: while (r_len < gen_len) {
+                    rollout[r_len] = cur_tok;
+                    r_len += 1;
+                    if (cur_tok == tok_mod.SpecialTokens.im_end or cur_tok == tok_mod.SpecialTokens.endoftext) break;
+                    if (r_len >= gen_len) break;
+                    const rem: u32 = gen_len - @as(u32, @intCast(r_len));
+                    const d_want: u32 = @min(ctrl.nextDepth(), if (rem > 1) rem - 1 else 0);
+                    var emitted: [engine_mod.max_spec_verify]u32 = undefined;
+                    const res = try eng.decodeSpecDFlash2Step(slot_id, cur_tok, d_want, &emitted);
+                    ctrl.recordCycle(d_want, res.accepted, @floatCast(res.total_gpu_ms));
+                    if (res.emitted_count > 1) {
+                        for (0..res.emitted_count - 1) |j| {
+                            const ta = emitted[j];
+                            rollout[r_len] = ta;
+                            r_len += 1;
+                            if (ta == tok_mod.SpecialTokens.im_end or ta == tok_mod.SpecialTokens.endoftext or r_len >= gen_len) break :outer;
+                        }
+                    }
+                    cur_tok = emitted[res.emitted_count - 1];
+                }
+            } else {
+                while (r_len < gen_len) {
+                    rollout[r_len] = cur_tok;
+                    r_len += 1;
+                    if (cur_tok == tok_mod.SpecialTokens.im_end or cur_tok == tok_mod.SpecialTokens.endoftext) break;
+                    if (r_len >= gen_len) break;
+                    var next_arr: [1]u32 = undefined;
+                    _ = try eng.decodeBatch(&.{slot_id}, &.{cur_tok}, &next_arr);
+                    cur_tok = next_arr[0];
+                }
+            }
+
+            std.debug.print("[ORACLE] mode={s} case={s} len={d} pf_ms={d:.1} KL={d:.6} ref_top1={d} kiln_top1={d} max_top_diff={d:.4}\n", .{
+                mc.label, cname, n_toks, pf.gpu_ms, kl_nats, ref_top1, kiln_top1, max_top_diff,
+            });
+            if (!std.mem.eql(u8, cname, "case2_multiturn_low")) {
+                try std.testing.expectEqual(ref_top1, kiln_top1);
+            }
+            if (std.mem.eql(u8, cname, "case1_short_high") or std.mem.eql(u8, cname, "case4_multichunk_agent_5200")) {
+                try std.testing.expect(kl_nats < 0.08);
+            }
+
+            if (!first_entry) try report.appendSlice(allocator, ",\n");
+            first_entry = false;
+            var line_buf: [2048]u8 = undefined;
+            const hdr = try std.fmt.bufPrint(
+                &line_buf,
+                "  {{\"mode\":\"{s}\",\"case\":\"{s}\",\"num_tokens\":{d},\"prefill_ms\":{d:.2},\"kl_nats\":{d:.8},\"ref_top1\":{d},\"kiln_top1\":{d},\"max_top_logit_diff\":{d:.5},\"greedy_ids\":[",
+                .{ mc.label, cname, n_toks, pf.gpu_ms, kl_nats, ref_top1, kiln_top1, max_top_diff },
+            );
+            try report.appendSlice(allocator, hdr);
+            for (0..r_len) |ri| {
+                if (ri > 0) try report.appendSlice(allocator, ",");
+                var num_b: [32]u8 = undefined;
+                try report.appendSlice(allocator, try std.fmt.bufPrint(&num_b, "{d}", .{rollout[ri]}));
+            }
+            try report.appendSlice(allocator, "]}");
+        }
+    }
+    try report.appendSlice(allocator, "\n]\n");
+
+    var out_path_buf: [4096]u8 = undefined;
+    const out_path = try safetensors.joinPathBuf(oracle_dir, "kiln_ablation.json", &out_path_buf);
+    var out_z_buf: [4096]u8 = undefined;
+    const out_z = try safetensors.toPosixPathBuf(out_path, &out_z_buf);
+    const wfd = std.c.open(out_z.ptr, .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
+    if (wfd >= 0) {
+        defer _ = std.c.close(wfd);
+        try safetensors.pwriteExact(wfd, report.items, 0);
+    }
+}

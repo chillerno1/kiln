@@ -2955,6 +2955,7 @@ kernel void q4_qsa_idx_select_topk(
     for (uint i = tid; i < 512u; i += 256u) {
         s_q[i] = float(q_idx[size_t(row) * 512u + i]);
     }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
     // Streaming top-512 via 256-lane bitonic merge buffer of 1024 entries (512 kept + 512 incoming = 8 KiB)
     threadgroup float buf_val[1024];

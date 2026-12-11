@@ -40,9 +40,11 @@ pub const UnifiedServeConfig = struct {
     qwen4_prefill_mode: qwen4.specs.PrefillMode = .int8,
     qwen4_prefill_chunk: u32 = 4096,
     qwen4_prefix_cache: usize = 16,
-    qwen4_temperature: f32 = 0.6,
+    qwen4_temperature: f32 = 1.0,
     qwen4_top_p: f32 = 0.95,
     qwen4_top_k: u32 = 20,
+    qwen4_presence_penalty: f32 = 0.0,
+    qwen4_effort: qwen4.tokenizer.ReasoningEffort = .low,
 
     // Inkling 2 Mini options
     inkling_model_dir: ?[]const u8 = null,
@@ -181,6 +183,8 @@ pub fn serveUnified(
             .default_temperature = cfg.qwen4_temperature,
             .default_top_p = cfg.qwen4_top_p,
             .default_top_k = cfg.qwen4_top_k,
+            .default_presence_penalty = cfg.qwen4_presence_penalty,
+            .default_effort = cfg.qwen4_effort,
         }, &q.eng, &q.tok);
         errdefer q.srv.deinit();
 

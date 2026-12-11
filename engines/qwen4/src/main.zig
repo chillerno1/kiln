@@ -642,10 +642,11 @@ fn runServe(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
     var spec_mode: spec.SpecMode = .off;
     var spec_depth: ?u32 = null;
     var prefix_entries: usize = 8;
-    var default_temperature: f32 = 0.6;
+    var default_temperature: f32 = 1.0;
     var default_top_p: f32 = 0.95;
     var default_top_k: u32 = 20;
     var default_presence_penalty: f32 = 0.0;
+    var default_effort: tokenizer.ReasoningEffort = .low;
     var bit_locked: bool = false;
     var rebuild_cache: bool = false;
 
@@ -708,6 +709,9 @@ fn runServe(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
         } else if (std.mem.eql(u8, args[i], "--presence-penalty") and i + 1 < args.len) {
             i += 1;
             default_presence_penalty = try std.fmt.parseFloat(f32, args[i]);
+        } else if ((std.mem.eql(u8, args[i], "--effort") or std.mem.eql(u8, args[i], "--default-effort")) and i + 1 < args.len) {
+            i += 1;
+            default_effort = tokenizer.ReasoningEffort.fromString(args[i]) orelse .high;
         } else if (std.mem.eql(u8, args[i], "--bit-locked")) {
             bit_locked = true;
         } else if (std.mem.eql(u8, args[i], "--rebuild-cache")) {
@@ -764,6 +768,7 @@ fn runServe(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
         .default_top_p = default_top_p,
         .default_top_k = default_top_k,
         .default_presence_penalty = default_presence_penalty,
+        .default_effort = default_effort,
     }, &eng, &tok);
     defer srv.deinit();
 

@@ -2181,8 +2181,9 @@ pub const Engine = struct {
         }
 
         const sc = sample_ctx.?;
-        var recent_buf: [64 + max_spec_verify]u32 = undefined;
-        const init_len = @min(sc.recent_tokens.len, 64);
+        const max_pen_win: usize = 1024;
+        var recent_buf: [max_pen_win + max_spec_verify]u32 = undefined;
+        const init_len = @min(sc.recent_tokens.len, max_pen_win);
         const init_start = sc.recent_tokens.len - init_len;
         @memcpy(recent_buf[0..init_len], sc.recent_tokens[init_start..]);
         var rec_len: usize = init_len;
@@ -2190,7 +2191,7 @@ pub const Engine = struct {
         var accepted: u32 = 0;
         var rejected_tok: ?u32 = null;
         while (accepted < actual_depth) : (accepted += 1) {
-            const win_start = if (rec_len > 64) rec_len - 64 else 0;
+            const win_start = if (rec_len > max_pen_win) rec_len - max_pen_win else 0;
             const vr = sc.sampler.verifyDraftToken(
                 self.logitsRowBf16(accepted),
                 sc.params,
@@ -2209,7 +2210,7 @@ pub const Engine = struct {
         if (rejected_tok) |rt| {
             out_emitted[accepted] = rt;
         } else {
-            const win_start = if (rec_len > 64) rec_len - 64 else 0;
+            const win_start = if (rec_len > max_pen_win) rec_len - max_pen_win else 0;
             out_emitted[accepted] = sc.sampler.sample(
                 self.logitsRowBf16(accepted),
                 sc.params,

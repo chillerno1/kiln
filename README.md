@@ -47,11 +47,12 @@ All timings are serialized warm medians using Metal hardware GPU timestamps (`GP
 | **`stable-audio-3-sm-music`** | Fast `44.1 kHz` Music T2A + Native LoRA & DoRA Adapters | Resident MLX | **Sub-100ms short clips** | Shares `T5Gemma` & LRU budget |
 | **`yue2-rs-ftw-4.6b`**<br>`48 kHz` Stereo Lyrics-to-Song (`38L` AR + `38L` Flow + Stereo VAE) | **30s Full CoT** (`Q8_0` AR + `fast` VAE)<br>**30s CoT Off** (`48` Flow steps)<br>**30s Draft** (`CoT off`, `24` Flow steps)<br>**AR 3-Stream CFG Decode** (`1,500` KV rows) | `20.10 s` (`BF16/fp32`)<br>`13.50 s` (`BF16/fp32`)<br>—<br>`84.3 tok/s` (`BF16 v0`) | **`10.49 s`**<br>**`6.09 s`**<br>**`5.03 s`**<br>**`197.3 tok/s`** | **`2.86×` RT** (**1.92×** speedup)<br>**`4.92×` RT** (**2.22×** speedup)<br>**`5.97×` RT** (`6.70 GiB` 3-tower cache)<br>Up to **`1,082 GB/s`** split-plane `Q8_0` |
 
-### 3. Typed Zero-Generation Decision Engine (`POST /v1/systemone` · `noul` / `choice` / `score`)
+### 3. Typed Zero-Generation Decision Engines (`POST /v1/systemone` · `noul` / `choice` / `score`)
 
 | Engine / Model | Workload | Reference / Baseline | **`kiln`** | Fidelity / Footprint |
 |---|---|---:|---:|---|
 | **`jev`**<br>`jevos-v4-q8_0.gguf` (`882M`, `17L` Llama GQA) | **7-Leaf Multi-Question** (`noul` + 3-way `choice` + 4-level PAVA `score`, `PromptTree` + state snapshot) | `28–130 ms` (CPU INT8) | **`6.58 ms`** (`6.45 ms` GPU) | `|dP| = 0.0010` vs exact FP32 `Q8_0` · `~1.5 GiB` UMA |
+| **`clef`**<br>`Cloudflare/clef-flash` (`9B`, `32L` Qwen3.5 GDN+FullAttn + `JointSchemaHead`) | **Single-Question** (`152` tok)<br>**Joint Multi-Question** (`noul` + `choice` + `score`, `334` tok) | `38.8 ms` med (`H200`)<br>`122.4 ms` p95 (`H200`) | **`64.7 ms`** (`52.1 ms` GPU + `11.3 ms` AMX)<br>**`122.6 ms`** (`105.4 ms` GPU + `17.6 ms` AMX) | `|dP| < 0.002` vs exact FP32<br>`18.0 GiB` zero-copy `mmap` BF16 |
 
 ---
 
@@ -102,10 +103,11 @@ Serve chat/reasoning/tool-calling LLMs and multi-model audio generation together
   --yue2-dir /path/to/YuE2-RS-FTW-4.6B \
   --loras-dir /path/to/sa3-loras \
   --codec-precision fast --yue2-quant q8_0 \
-  --jev-model /path/to/jevos-v4
+  --jev-model /path/to/jevos-v4 \
+  --clef-model /path/to/clef-flash
 ```
 
-#### Option B — Dedicated Per-Engine Ports & CLI Subcommands (`kiln <qwen4|inkling|audio|jev>`)
+#### Option B — Dedicated Per-Engine Ports & CLI Subcommands (`kiln <qwen4|inkling|audio|jev|clef>`)
 ```sh
 # Inkling 2 Mini — 1M context Q4 KV OpenAI HTTP/1.1 + SSE server
 ./zig-out/bin/kiln inkling serve \
@@ -126,6 +128,11 @@ Serve chat/reasoning/tool-calling LLMs and multi-model audio generation together
 ./zig-out/bin/kiln jev serve \
   --model /path/to/jevos-v4 \
   --host 127.0.0.1 --port 8083 --ctx 8192 --state-cache 16
+
+# Cloudflare Clef-Flash — Joint-schema typed decision server (POST /v1/systemone: clef-flash, Cloudflare/clef-flash)
+./zig-out/bin/kiln clef serve \
+  --model /path/to/clef-flash \
+  --host 127.0.0.1 --port 8084 --ctx 8192
 ```
 
 ### 3. Query the Embedded Optimization Knowledge Base (`kiln kb`)
@@ -143,8 +150,8 @@ Serve chat/reasoning/tool-calling LLMs and multi-model audio generation together
 ```text
 kiln/
 ├── assets/                         # Dark-mode benchmark & system architecture SVG diagrams
-├── build.zig & build_support.zig   # Unified build for `kiln`, 5 Metal 4.0 `.metallib` targets, and 5 test suites
-├── kiln.zig & main.zig             # Workspace module & CLI (`info | bench-hw | kb | check-privacy | serve | qwen4 | inkling | audio | jev`)
+├── build.zig & build_support.zig   # Unified build for `kiln`, 6 Metal 4.0 `.metallib` targets, and 6 test suites
+├── kiln.zig & main.zig             # Workspace module & CLI (`info | bench-hw | kb | check-privacy | serve | qwen4 | inkling | audio | jev | clef`)
 ├── core/
 │   ├── metal/                      # Unified Obj-C Metal 4.0 bridge (C psoTable), MetalCtx, BufferSlice, PSO gate, NAX gemm
 │   ├── weights/                    # POSIX mmap + madvise hints, 16KiB-aligned `KILNW001` container, SafetensorsView, GgufFile v3
@@ -160,7 +167,8 @@ kiln/
 │   ├── qwen4/                      # Qwen4-35B-A3B (WY GDN + paged QSA + Host-PLE + 256E NAX MoE + MTP + DFlash2)
 │   ├── inkling/                    # Inkling 2 Mini (48-visit hybrid SWA + strip convs + NVFP4/NAX MoE + DSpark)
 │   ├── audio/                      # Stable Audio 3 Medium/Small + LoRA/DoRA + YuE2-RS-FTW-4.6B + JobRunner
-│   └── jev/                        # Jevos (`jevos-v4`) single-pass `POST /v1/systemone` decision engine + PromptTree + PAVA
+│   ├── jev/                        # Jevos (`jevos-v4`) single-pass `POST /v1/systemone` decision engine + PromptTree + PAVA
+│   └── clef/                       # Cloudflare Clef (`clef-flash`) 32L Qwen3.5 GDN+FullAttn + `JointSchemaHead` `/v1/systemone` engine
 └── kb/
     ├── SKILL.md & TRAPS.md         # Physics-first roofline optimization playbook & <=30-entry trap firewall
     ├── metal4-nax/                 # Native Apple Silicon Metal 4.0 NAX technique cards

@@ -4,6 +4,7 @@
 //!   - `inkling-2-mini` (`engines/inkling/`: 1M context, Q4/Q8/BF16 KV, DSpark, SSE reasoning + tools, `/tokenize`)
 //!   - `stable-audio-3-medium`, `stable-audio-3-sm-music`, `yue2-rs-ftw-4.6b` (`engines/audio/`: LoRA/DoRA, async/sync WAV jobs)
 //!   - `jevos-v4` (`engines/jev/`: single-pass zero-generation `POST /v1/systemone` typed decisions + `PromptTree` + state snapshots)
+//!   - `clef-flash` (`engines/clef/`: single-pass 32L Qwen3_5 GDN+FullAttn + `JointSchemaHead` `POST /v1/systemone` joint decisions)
 const std = @import("std");
 const qwen4 = @import("qwen4/src/main.zig");
 const ink_engine = @import("inkling/src/engine.zig");
@@ -19,6 +20,8 @@ const audio_same_l = @import("audio/src/same_l.zig");
 const audio_yue2 = @import("audio/src/yue2_backend.zig");
 const jev_engine = @import("jev/src/engine.zig");
 const jev_server = @import("jev/src/server.zig");
+const clef_engine = @import("clef/src/engine.zig");
+const clef_server = @import("clef/src/server.zig");
 
 pub const UnifiedServeConfig = struct {
     host: []const u8 = "127.0.0.1",
@@ -57,6 +60,10 @@ pub const UnifiedServeConfig = struct {
     jev_ctx: u32 = 8192,
     jev_state_cache: usize = 16,
     jev_state_cache_tokens: usize = 8192,
+
+    // Cloudflare Clef (`clef-flash` / `Cloudflare/clef-flash` `/v1/systemone` joint-schema decision model) options
+    clef_model_dir: ?[]const u8 = null,
+    clef_ctx: u32 = 8192,
 };
 
 const Qwen4Bundle = struct {
@@ -85,12 +92,18 @@ const JevBundle = struct {
     srv: jev_server.Server,
 };
 
+const ClefBundle = struct {
+    eng: clef_engine.Engine,
+    srv: clef_server.Server,
+};
+
 pub fn hasAnyConfiguredModels(cfg: UnifiedServeConfig) bool {
     return cfg.qwen4_model_dir != null or
         cfg.inkling_model_dir != null or
         cfg.audio_models_dir.len > 0 or
         cfg.yue2_dir.len > 0 or
-        cfg.jev_model_path != null;
+        cfg.jev_model_path != null or
+        cfg.clef_model_dir != null;
 }
 
 pub fn serveUnified(
@@ -266,13 +279,48 @@ pub fn serveUnified(
         jev_opt = jb;
     }
 
+    var clef_opt: ?*ClefBundle = null;
+    var clef_metallib_z: ?[:0]u8 = null;
+    defer {
+        if (clef_opt) |cb| {
+            cb.eng.deinit();
+            allocator.destroy(cb);
+        }
+        if (clef_metallib_z) |p| allocator.free(p);
+    }
+
+    if (cfg.clef_model_dir) |c_dir| {
+        const mlib = try std.fs.path.joinZ(allocator, &.{ exe_dir, "kiln_clef.metallib" });
+        clef_metallib_z = mlib;
+
+        const cb = try allocator.create(ClefBundle);
+        errdefer allocator.destroy(cb);
+        cb.eng = try clef_engine.Engine.init(allocator, mlib, c_dir, .{
+            .max_ctx = cfg.clef_ctx,
+        });
+        errdefer cb.eng.deinit();
+        const api_key = if (std.c.getenv("CLEF_API_KEY")) |raw|
+            std.mem.span(raw)
+        else if (std.c.getenv("JEV_API_KEY")) |raw|
+            std.mem.span(raw)
+        else
+            "";
+        cb.srv = clef_server.Server.init(allocator, .{
+            .host = cfg.host,
+            .port = cfg.port,
+            .max_ctx = cfg.clef_ctx,
+            .api_key = api_key,
+        }, &cb.eng);
+        clef_opt = cb;
+    }
+
     const address = try std.Io.net.IpAddress.parse(cfg.host, cfg.port);
     var listener = try address.listen(io, .{ .reuse_address = true });
     defer listener.deinit(io);
 
     std.debug.print(
-        "kiln unified gateway listening on {f} (qwen4={any}, inkling={any}, audio={any}, jev={any})\n",
-        .{ listener.socket.address, q4_opt != null, ink_opt != null, audio_opt != null, jev_opt != null },
+        "kiln unified gateway listening on {f} (qwen4={any}, inkling={any}, audio={any}, jev={any}, clef={any})\n",
+        .{ listener.socket.address, q4_opt != null, ink_opt != null, audio_opt != null, jev_opt != null, clef_opt != null },
     );
 
     const RouterCtx = struct {
@@ -282,6 +330,7 @@ pub fn serveUnified(
         ink: ?*InklingBundle,
         audio: ?*AudioBundle,
         jev: ?*JevBundle,
+        clef: ?*ClefBundle,
     };
     var rctx: RouterCtx = .{
         .allocator = allocator,
@@ -290,6 +339,7 @@ pub fn serveUnified(
         .ink = ink_opt,
         .audio = audio_opt,
         .jev = jev_opt,
+        .clef = clef_opt,
     };
 
     while (true) {
@@ -366,19 +416,50 @@ fn handleGatewayStream(rctx: anytype, stream: std.Io.net.Stream) void {
             .inkling_loaded = rctx.ink != null,
             .audio_loaded = rctx.audio != null,
             .jev_loaded = rctx.jev != null,
+            .clef_loaded = rctx.clef != null,
         }, .{}, &out.writer) catch return;
         out.writer.writeByte('\n') catch return;
         writeJsonBytes(fd, alloc, 200, "OK", out.written());
         return;
     }
 
-    // 2. Jevos typed decision endpoint (`/v1/systemone`)
+    // 2. Typed decision endpoint (`/v1/systemone` -> routes between `jevos-v4` and `clef-flash` by `"model"`)
     if (std.mem.eql(u8, path, "/v1/systemone")) {
-        const jb = rctx.jev orelse {
-            writeSimpleJson(fd, 404, "Not Found", "{\"error\":\"JevEngineNotConfigured\"}\n");
+        const sys_model = extractModelField(alloc, body);
+        const served_clef = if (rctx.clef) |cb| cb.eng.served_name else "clef-flash";
+        const wants_clef = if (sys_model) |m| clef_server.isClefModelName(served_clef, m) else false;
+        const wants_jev = if (sys_model) |m|
+            (std.ascii.eqlIgnoreCase(m, "jevos-v4") or
+                (m.len >= 4 and std.ascii.eqlIgnoreCase(m[0..4], "jev-")) or
+                (if (rctx.jev) |jb| std.ascii.eqlIgnoreCase(m, jb.eng.served_name) else false))
+        else
+            false;
+
+        if (wants_clef) {
+            const cb = rctx.clef orelse {
+                writeSimpleJson(fd, 404, "Not Found", "{\"error\":\"ClefEngineNotConfigured\"}\n");
+                return;
+            };
+            cb.srv.dispatchPreRead(fd, method, path, head, body);
             return;
-        };
-        jb.srv.dispatchPreRead(fd, method, path, head, body);
+        }
+        if (wants_jev) {
+            const jb = rctx.jev orelse {
+                writeSimpleJson(fd, 404, "Not Found", "{\"error\":\"JevEngineNotConfigured\"}\n");
+                return;
+            };
+            jb.srv.dispatchPreRead(fd, method, path, head, body);
+            return;
+        }
+        if (rctx.jev) |jb| {
+            jb.srv.dispatchPreRead(fd, method, path, head, body);
+            return;
+        }
+        if (rctx.clef) |cb| {
+            cb.srv.dispatchPreRead(fd, method, path, head, body);
+            return;
+        }
+        writeSimpleJson(fd, 404, "Not Found", "{\"error\":\"DecisionEngineNotConfigured\"}\n");
         return;
     }
 
@@ -462,6 +543,12 @@ fn writeUnifiedModels(rctx: anytype, w: *std.Io.Writer) !void {
         items[n] = .{ .id = jb.eng.served_name, .name = jb.eng.served_name, .modality = "decision" };
         n += 1;
         items[n] = .{ .id = "jev-latest", .name = "jev-latest", .modality = "decision" };
+        n += 1;
+    }
+    if (rctx.clef != null) {
+        items[n] = .{ .id = "clef-flash", .name = "clef-flash", .modality = "decision" };
+        n += 1;
+        items[n] = .{ .id = "Cloudflare/clef-flash", .name = "Cloudflare/clef-flash", .modality = "decision" };
         n += 1;
     }
     if (rctx.audio) |ab| {

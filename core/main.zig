@@ -6,6 +6,7 @@ const qwen4_cli = @import("../engines/qwen4/src/main.zig");
 const inkling_cli = @import("../engines/inkling/src/main.zig");
 const audio_cli = @import("../engines/audio/src/main.zig");
 const jev_cli = @import("../engines/jev/src/main.zig");
+const clef_cli = @import("../engines/clef/src/main.zig");
 
 const privacy_cli = @import("privacy_cli.zig");
 
@@ -19,6 +20,7 @@ const Command = enum {
     inkling,
     audio,
     jev,
+    clef,
 };
 
 const help_text =
@@ -42,6 +44,7 @@ const help_text =
     \\             [--audio-models-dir DIR] [--yue2-dir DIR] [--loras-dir DIR]
     \\             [--codec-precision fast|fp32] [--yue2-quant auto|bf16|q8_0]
     \\             [--jev-model PATH_OR_DIR] [--jev-ctx 8192] [--jev-state-cache 16] [--jev-state-cache-tokens 8192]
+    \\             [--clef-model DIR] [--clef-ctx 8192]
     \\
     \\Dedicated Engine Subcommands (1:1 CLI & Dedicated-Port Server Cutover):
     \\  qwen4      <serve|generate|inspect|profile|bench-batch|bench-hw> [options]
@@ -52,6 +55,8 @@ const help_text =
     \\             Serves Stable Audio 3 Medium, Stable Audio 3 Small-Music (LoRA/DoRA), and YuE2-RS-FTW-4.6B
     \\  jev        <serve|decide|bench> [options]
     \\             Serves Jevos (jevos-v4 / jev-*) zero-generation POST /v1/systemone typed decision model
+    \\  clef       <serve|decide|bench> [options]
+    \\             Serves Cloudflare Clef (clef-flash / Cloudflare/clef-flash) joint-schema POST /v1/systemone decision model
     \\
 ;
 
@@ -83,6 +88,7 @@ fn run(init: std.process.Init) !void {
         .inkling => return inkling_cli.runWithArgs(allocator, args[1..]),
         .audio => return audio_cli.runWithArgs(init, args[1..]),
         .jev => return jev_cli.runWithArgs(init, args[1..]),
+        .clef => return clef_cli.runWithArgs(init, args[1..]),
         .kb => return runKb(arena, io, args[2..], out),
         .@"check-privacy" => {
             const ok = try privacy_cli.runCli(arena, io, args[2..], out);
@@ -116,6 +122,7 @@ fn run(init: std.process.Init) !void {
                 "stable-audio-3-sm-music (audio)",
                 "yue2-rs-ftw-4.6b (audio)",
                 "jevos-v4 (jev)",
+                "clef-flash (clef)",
             };
 
             try std.json.Stringify.value(.{
@@ -158,6 +165,7 @@ fn run(init: std.process.Init) !void {
                 .yue2_dir = envOpt("KILN_YUE2_DIR") orelse "",
                 .loras_dir = envOpt("KILN_LORAS_DIR") orelse "",
                 .jev_model_path = envOpt("KILN_JEV_MODEL"),
+                .clef_model_dir = envOpt("KILN_CLEF_MODEL"),
             };
 
             var i: usize = 2;
@@ -219,6 +227,10 @@ fn run(init: std.process.Init) !void {
                     ucfg.jev_state_cache = try std.fmt.parseInt(usize, val, 10);
                 } else if (std.mem.eql(u8, flag, "--jev-state-cache-tokens")) {
                     ucfg.jev_state_cache_tokens = try std.fmt.parseInt(usize, val, 10);
+                } else if (std.mem.eql(u8, flag, "--clef-model")) {
+                    ucfg.clef_model_dir = val;
+                } else if (std.mem.eql(u8, flag, "--clef-ctx")) {
+                    ucfg.clef_ctx = try std.fmt.parseInt(u32, val, 10);
                 } else return error.UnknownFlag;
             }
 

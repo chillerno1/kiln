@@ -44,6 +44,18 @@ pub fn build(b: *std.Build) void {
         },
     });
 
+    const jev_metallib = support.addMetal4Library(b, .{
+        .name = "kiln_jev",
+        .root_shader = b.path("engines/jev/shaders/jev.metal"),
+        .include_dirs = &.{
+            b.path("core/metal"),
+            b.path("shaders"),
+            b.path("shaders/include"),
+            b.path("engines/jev/src"),
+            b.path("engines/jev/shaders"),
+        },
+    });
+
     // 2. C ABI translations
     const kiln_abi = b.addTranslateC(.{
         .root_source_file = b.path("core/metal/kiln_abi.h"),
@@ -57,6 +69,14 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     }).createModule();
 
+    const jev_abi_tc = b.addTranslateC(.{
+        .root_source_file = b.path("engines/jev/src/jev_abi.h"),
+        .target = target,
+        .optimize = optimize,
+    });
+    jev_abi_tc.addIncludePath(b.path("core/metal"));
+    const jev_abi = jev_abi_tc.createModule();
+
     // 3. Single unified `kiln` executable hosting all engine families
     const exe_mod = support.createMetalModule(
         b,
@@ -67,6 +87,7 @@ pub fn build(b: *std.Build) void {
         kiln_abi,
     );
     exe_mod.addImport("kernel_abi", audio_abi);
+    exe_mod.addImport("jev_abi", jev_abi);
     support.addYue2SamplerCpp(b, exe_mod);
 
     const exe = b.addExecutable(.{
@@ -77,6 +98,7 @@ pub fn build(b: *std.Build) void {
     exe.step.dependOn(audio_metallib.install_step);
     exe.step.dependOn(inkling_metallib.install_step);
     exe.step.dependOn(qwen4_metallib.install_step);
+    exe.step.dependOn(jev_metallib.install_step);
     b.installArtifact(exe);
 
     const run_step = b.step("run", "Run kiln CLI");
@@ -116,7 +138,10 @@ pub fn build(b: *std.Build) void {
     {
         const core_opts = b.addOptions();
         core_opts.addOptionPath("metallib", core_metallib.metallib);
+        core_opts.addOption(bool, "run_core", true);
+        core_opts.addOption(bool, "run_jev", false);
         const mod = support.createMetalModule(b, target, optimize, false, b.path("kiln.zig"), kiln_abi);
+        mod.addImport("jev_abi", jev_abi);
         mod.addOptions("test_options", core_opts);
         const run_t = b.addRunArtifact(b.addTest(.{ .name = "test-core", .root_module = mod }));
         run_t.step.dependOn(core_metallib.install_step);
@@ -144,6 +169,23 @@ pub fn build(b: *std.Build) void {
         run_t.step.dependOn(inkling_metallib.install_step);
         run_t.stdio = .inherit;
         const s = b.step("test-inkling", "Run Inkling 2 Mini unit tests");
+        s.dependOn(&run_t.step);
+        all_tests.dependOn(s);
+    }
+
+    // 4d. Jevos decision engine test suite
+    {
+        const jev_opts = b.addOptions();
+        jev_opts.addOptionPath("metallib", jev_metallib.metallib);
+        jev_opts.addOption(bool, "run_core", false);
+        jev_opts.addOption(bool, "run_jev", true);
+        const mod = support.createMetalModule(b, target, optimize, false, b.path("kiln.zig"), kiln_abi);
+        mod.addImport("jev_abi", jev_abi);
+        mod.addOptions("test_options", jev_opts);
+        const run_t = b.addRunArtifact(b.addTest(.{ .name = "test-jev", .root_module = mod }));
+        run_t.step.dependOn(jev_metallib.install_step);
+        run_t.stdio = .inherit;
+        const s = b.step("test-jev", "Run Jevos decision engine unit and Metal 4.0 GPU tests");
         s.dependOn(&run_t.step);
         all_tests.dependOn(s);
     }

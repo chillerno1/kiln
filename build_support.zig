@@ -80,6 +80,7 @@ pub fn createMetalModule(
     mod.addIncludePath(b.path("engines/audio/src"));
     mod.addIncludePath(b.path("engines/inkling/src"));
     mod.addIncludePath(b.path("engines/qwen4/src"));
+    mod.addIncludePath(b.path("engines/jev/src"));
     mod.addCSourceFile(.{
         .file = b.path("core/metal/metal_bridge.m"),
         .flags = &.{ "-O3", "-fobjc-arc", "-Wno-deprecated-declarations" },

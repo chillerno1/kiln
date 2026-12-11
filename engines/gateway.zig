@@ -3,6 +3,7 @@
 //!   - `Qwen4-35B-A3B` (`engines/qwen4/`: continuous batching, Host-PLE, MTP/DFlash2, PrefixStateCache, SSE reasoning + tools)
 //!   - `inkling-2-mini` (`engines/inkling/`: 1M context, Q4/Q8/BF16 KV, DSpark, SSE reasoning + tools, `/tokenize`)
 //!   - `stable-audio-3-medium`, `stable-audio-3-sm-music`, `yue2-rs-ftw-4.6b` (`engines/audio/`: LoRA/DoRA, async/sync WAV jobs)
+//!   - `jevos-v4` (`engines/jev/`: single-pass zero-generation `POST /v1/systemone` typed decisions + `PromptTree` + state snapshots)
 const std = @import("std");
 const qwen4 = @import("qwen4/src/main.zig");
 const ink_engine = @import("inkling/src/engine.zig");
@@ -16,6 +17,8 @@ const audio_server = @import("audio/src/server.zig");
 const audio_api = @import("audio/src/backend.zig");
 const audio_same_l = @import("audio/src/same_l.zig");
 const audio_yue2 = @import("audio/src/yue2_backend.zig");
+const jev_engine = @import("jev/src/engine.zig");
+const jev_server = @import("jev/src/server.zig");
 
 pub const UnifiedServeConfig = struct {
     host: []const u8 = "127.0.0.1",
@@ -32,6 +35,9 @@ pub const UnifiedServeConfig = struct {
     qwen4_prefill_mode: qwen4.specs.PrefillMode = .int8,
     qwen4_prefill_chunk: u32 = 4096,
     qwen4_prefix_cache: usize = 16,
+    qwen4_temperature: f32 = 0.6,
+    qwen4_top_p: f32 = 0.95,
+    qwen4_top_k: u32 = 20,
 
     // Inkling 2 Mini options
     inkling_model_dir: ?[]const u8 = null,
@@ -45,6 +51,12 @@ pub const UnifiedServeConfig = struct {
     loras_dir: []const u8 = "",
     codec_precision: audio_same_l.Precision = .mlx_gpu_fixture,
     yue2_quant: audio_yue2.Quant = .auto,
+
+    // Jevos (`jevos-v4` / `jev-*` `/v1/systemone` decision model) options
+    jev_model_path: ?[]const u8 = null,
+    jev_ctx: u32 = 8192,
+    jev_state_cache: usize = 16,
+    jev_state_cache_tokens: usize = 8192,
 };
 
 const Qwen4Bundle = struct {
@@ -68,11 +80,17 @@ const AudioBundle = struct {
     runner: audio_jobs.JobRunner,
 };
 
+const JevBundle = struct {
+    eng: jev_engine.Engine,
+    srv: jev_server.Server,
+};
+
 pub fn hasAnyConfiguredModels(cfg: UnifiedServeConfig) bool {
     return cfg.qwen4_model_dir != null or
         cfg.inkling_model_dir != null or
         cfg.audio_models_dir.len > 0 or
-        cfg.yue2_dir.len > 0;
+        cfg.yue2_dir.len > 0 or
+        cfg.jev_model_path != null;
 }
 
 pub fn serveUnified(
@@ -129,6 +147,9 @@ pub fn serveUnified(
             .max_batch = cfg.qwen4_max_batch,
             .spec_mode = cfg.qwen4_spec,
             .prefix_cache_entries = cfg.qwen4_prefix_cache,
+            .default_temperature = cfg.qwen4_temperature,
+            .default_top_p = cfg.qwen4_top_p,
+            .default_top_k = cfg.qwen4_top_k,
         }, &q.eng, &q.tok);
         errdefer q.srv.deinit();
 
@@ -213,13 +234,45 @@ pub fn serveUnified(
         audio_opt = ab;
     }
 
+    var jev_opt: ?*JevBundle = null;
+    var jev_metallib_z: ?[:0]u8 = null;
+    defer {
+        if (jev_opt) |jb| {
+            jb.eng.deinit();
+            allocator.destroy(jb);
+        }
+        if (jev_metallib_z) |p| allocator.free(p);
+    }
+
+    if (cfg.jev_model_path) |j_path| {
+        const mlib = try std.fs.path.joinZ(allocator, &.{ exe_dir, "kiln_jev.metallib" });
+        jev_metallib_z = mlib;
+
+        const jb = try allocator.create(JevBundle);
+        errdefer allocator.destroy(jb);
+        jb.eng = try jev_engine.Engine.init(allocator, mlib, j_path, .{
+            .max_ctx = cfg.jev_ctx,
+            .state_cache_entries = cfg.jev_state_cache,
+            .state_cache_tokens = cfg.jev_state_cache_tokens,
+        });
+        errdefer jb.eng.deinit();
+        const api_key = if (std.c.getenv("JEV_API_KEY")) |raw| std.mem.span(raw) else "";
+        jb.srv = jev_server.Server.init(allocator, .{
+            .host = cfg.host,
+            .port = cfg.port,
+            .max_ctx = cfg.jev_ctx,
+            .api_key = api_key,
+        }, &jb.eng);
+        jev_opt = jb;
+    }
+
     const address = try std.Io.net.IpAddress.parse(cfg.host, cfg.port);
     var listener = try address.listen(io, .{ .reuse_address = true });
     defer listener.deinit(io);
 
     std.debug.print(
-        "kiln unified gateway listening on {f} (qwen4={any}, inkling={any}, audio={any})\n",
-        .{ listener.socket.address, q4_opt != null, ink_opt != null, audio_opt != null },
+        "kiln unified gateway listening on {f} (qwen4={any}, inkling={any}, audio={any}, jev={any})\n",
+        .{ listener.socket.address, q4_opt != null, ink_opt != null, audio_opt != null, jev_opt != null },
     );
 
     const RouterCtx = struct {
@@ -228,6 +281,7 @@ pub fn serveUnified(
         q4: ?*Qwen4Bundle,
         ink: ?*InklingBundle,
         audio: ?*AudioBundle,
+        jev: ?*JevBundle,
     };
     var rctx: RouterCtx = .{
         .allocator = allocator,
@@ -235,6 +289,7 @@ pub fn serveUnified(
         .q4 = q4_opt,
         .ink = ink_opt,
         .audio = audio_opt,
+        .jev = jev_opt,
     };
 
     while (true) {
@@ -310,13 +365,24 @@ fn handleGatewayStream(rctx: anytype, stream: std.Io.net.Stream) void {
             .qwen4_loaded = rctx.q4 != null,
             .inkling_loaded = rctx.ink != null,
             .audio_loaded = rctx.audio != null,
+            .jev_loaded = rctx.jev != null,
         }, .{}, &out.writer) catch return;
         out.writer.writeByte('\n') catch return;
         writeJsonBytes(fd, alloc, 200, "OK", out.written());
         return;
     }
 
-    // 2. Audio endpoints (`/v1/loras`, `/v1/audio/*`, `/v1/jobs`)
+    // 2. Jevos typed decision endpoint (`/v1/systemone`)
+    if (std.mem.eql(u8, path, "/v1/systemone")) {
+        const jb = rctx.jev orelse {
+            writeSimpleJson(fd, 404, "Not Found", "{\"error\":\"JevEngineNotConfigured\"}\n");
+            return;
+        };
+        jb.srv.dispatchPreRead(fd, method, path, head, body);
+        return;
+    }
+
+    // 3. Audio endpoints (`/v1/loras`, `/v1/audio/*`, `/v1/jobs`)
     if (std.mem.eql(u8, path, "/v1/loras") or
         std.mem.startsWith(u8, path, "/v1/audio/") or
         std.mem.eql(u8, path, "/v1/jobs"))
@@ -376,19 +442,26 @@ fn handleGatewayStream(rctx: anytype, stream: std.Io.net.Stream) void {
 fn writeUnifiedModels(rctx: anytype, w: *std.Io.Writer) !void {
     const ModelItem = struct {
         id: []const u8,
+        name: []const u8,
         object: []const u8 = "model",
         modality: []const u8,
         available: bool = true,
     };
-    var items: [24]ModelItem = undefined;
+    var items: [32]ModelItem = undefined;
     var n: usize = 0;
 
     if (rctx.q4 != null) {
-        items[n] = .{ .id = "Qwen4-35B-A3B", .modality = "text" };
+        items[n] = .{ .id = "Qwen4-35B-A3B", .name = "Qwen4-35B-A3B", .modality = "text" };
         n += 1;
     }
     if (rctx.ink != null) {
-        items[n] = .{ .id = "inkling-2-mini", .modality = "text" };
+        items[n] = .{ .id = "inkling-2-mini", .name = "inkling-2-mini", .modality = "text" };
+        n += 1;
+    }
+    if (rctx.jev) |jb| {
+        items[n] = .{ .id = jb.eng.served_name, .name = jb.eng.served_name, .modality = "decision" };
+        n += 1;
+        items[n] = .{ .id = "jev-latest", .name = "jev-latest", .modality = "decision" };
         n += 1;
     }
     if (rctx.audio) |ab| {
@@ -396,13 +469,18 @@ fn writeUnifiedModels(rctx: anytype, w: *std.Io.Writer) !void {
         for (ab.runner.describeModels(&descs)) |d| {
             items[n] = .{
                 .id = d.id,
+                .name = d.id,
                 .modality = @tagName(d.family),
                 .available = d.available,
             };
             n += 1;
         }
     }
-    try std.json.Stringify.value(.{ .object = "list", .data = items[0..n] }, .{}, w);
+    try std.json.Stringify.value(.{
+        .object = "list",
+        .data = items[0..n],
+        .models = items[0..n],
+    }, .{}, w);
     try w.writeByte('\n');
 }
 

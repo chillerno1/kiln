@@ -6,6 +6,7 @@ pub const gemm = @import("metal/gemm.zig");
 pub const mmap = @import("weights/mmap.zig");
 pub const container = @import("weights/container.zig");
 pub const safetensors = @import("weights/safetensors.zig");
+pub const gguf = @import("weights/gguf.zig");
 
 pub const spec = @import("decode/spec.zig");
 pub const sampler = @import("decode/sampler.zig");

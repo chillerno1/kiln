@@ -1,7 +1,10 @@
 //! Root workspace module for `kiln` — re-exporting shared `core/` primitives and `engines/`.
 pub const core = @import("core/root.zig");
 pub const engines = @import("engines/registry.zig");
+pub const jev = @import("engines/jev/src/main.zig");
 
 test {
-    _ = @import("core/tests.zig");
+    const opts = @import("test_options");
+    if (opts.run_core) _ = @import("core/tests.zig");
+    if (opts.run_jev) _ = @import("engines/jev/src/main.zig");
 }

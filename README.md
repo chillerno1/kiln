@@ -10,7 +10,7 @@
 [![Knowledge Base](https://img.shields.io/badge/Optimization_KB-803_Cards_(CC0)-8b5cf6)](./kb/SKILL.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 
-*One stripped native binary. Zero Python. Static single-command-buffer Metal 4.0 forward graphs across hybrid MoE LLMs, 1M-context coding engines, rectified-flow audio diffusion, and 3-tower lyrics-to-song.*
+*One stripped native binary. Zero Python. Static single-command-buffer Metal 4.0 forward graphs across hybrid MoE LLMs, 1M-context coding engines, zero-generation typed decision models, rectified-flow audio diffusion, and 3-tower lyrics-to-song.*
 
 </div>
 
@@ -46,6 +46,12 @@ All timings are serialized warm medians using Metal hardware GPU timestamps (`GP
 | **`stable-audio-3-medium`**<br>`44.1 kHz` Stereo (`T5Gemma` + `1.4B` DiT + `SAME-L`) | **5s Text-to-Audio** (`8` steps)<br>**30s Text-to-Audio** (`8` steps)<br>**120s Text-to-Audio** (`8` steps)<br>**15s Audio-to-Audio** (+ byte-exact inpainting & LoRA/DoRA) | `295.9 ms` (`MLX 0.32.5`)<br>`547.0 ms` (`MLX 0.32.5`)<br>`1,473.1 ms` (`MLX 0.32.5`)<br>`476.3 ms` (`MLX 0.32.5`) | **`140.1 ms`**<br>**`369.8 ms`**<br>**`1,153.3 ms`**<br>**`320.2 ms`** | **`35.7×` RT** (**2.11×** vs MLX)<br>**`81.1×` RT** (**1.48×** vs MLX)<br>**`104.0×` RT** (**1.28×** vs MLX)<br>**`46.8×` RT** (**1.49×** vs MLX) |
 | **`stable-audio-3-sm-music`** | Fast `44.1 kHz` Music T2A + Native LoRA & DoRA Adapters | Resident MLX | **Sub-100ms short clips** | Shares `T5Gemma` & LRU budget |
 | **`yue2-rs-ftw-4.6b`**<br>`48 kHz` Stereo Lyrics-to-Song (`38L` AR + `38L` Flow + Stereo VAE) | **30s Full CoT** (`Q8_0` AR + `fast` VAE)<br>**30s CoT Off** (`48` Flow steps)<br>**30s Draft** (`CoT off`, `24` Flow steps)<br>**AR 3-Stream CFG Decode** (`1,500` KV rows) | `20.10 s` (`BF16/fp32`)<br>`13.50 s` (`BF16/fp32`)<br>—<br>`84.3 tok/s` (`BF16 v0`) | **`10.49 s`**<br>**`6.09 s`**<br>**`5.03 s`**<br>**`197.3 tok/s`** | **`2.86×` RT** (**1.92×** speedup)<br>**`4.92×` RT** (**2.22×** speedup)<br>**`5.97×` RT** (`6.70 GiB` 3-tower cache)<br>Up to **`1,082 GB/s`** split-plane `Q8_0` |
+
+### 3. Typed Zero-Generation Decision Engine (`POST /v1/systemone` · `noul` / `choice` / `score`)
+
+| Engine / Model | Workload | Reference / Baseline | **`kiln`** | Fidelity / Footprint |
+|---|---|---:|---:|---|
+| **`jev`**<br>`jevos-v4-q8_0.gguf` (`882M`, `17L` Llama GQA) | **7-Leaf Multi-Question** (`noul` + 3-way `choice` + 4-level PAVA `score`, `PromptTree` + state snapshot) | `28–130 ms` (CPU INT8) | **`6.58 ms`** (`6.45 ms` GPU) | `|dP| = 0.0010` vs exact FP32 `Q8_0` · `~1.5 GiB` UMA |
 
 ---
 
@@ -95,10 +101,11 @@ Serve chat/reasoning/tool-calling LLMs and multi-model audio generation together
   --audio-models-dir /path/to/sa3-mlx-models \
   --yue2-dir /path/to/YuE2-RS-FTW-4.6B \
   --loras-dir /path/to/sa3-loras \
-  --codec-precision fast --yue2-quant q8_0
+  --codec-precision fast --yue2-quant q8_0 \
+  --jev-model /path/to/jevos-v4
 ```
 
-#### Option B — Dedicated Per-Engine Ports & CLI Subcommands (`kiln <qwen4|inkling|audio>`)
+#### Option B — Dedicated Per-Engine Ports & CLI Subcommands (`kiln <qwen4|inkling|audio|jev>`)
 ```sh
 # Inkling 2 Mini — 1M context Q4 KV OpenAI HTTP/1.1 + SSE server
 ./zig-out/bin/kiln inkling serve \
@@ -114,6 +121,11 @@ Serve chat/reasoning/tool-calling LLMs and multi-model audio generation together
 ./zig-out/bin/kiln audio serve \
   --models-dir /path/to/sa3-mlx-models --yue2-dir /path/to/YuE2-RS-FTW-4.6B --loras-dir /path/to/sa3-loras \
   --host 127.0.0.1 --port 8082 --codec-precision fast --yue2-quant q8_0
+
+# Jevos — Zero-generation typed decision server (POST /v1/systemone: noul, choice, score)
+./zig-out/bin/kiln jev serve \
+  --model /path/to/jevos-v4 \
+  --host 127.0.0.1 --port 8083 --ctx 8192 --state-cache 16
 ```
 
 ### 3. Query the Embedded Optimization Knowledge Base (`kiln kb`)
@@ -131,11 +143,11 @@ Serve chat/reasoning/tool-calling LLMs and multi-model audio generation together
 ```text
 kiln/
 ├── assets/                         # Dark-mode benchmark & system architecture SVG diagrams
-├── build.zig & build_support.zig   # Unified build for `kiln`, 4 Metal 4.0 `.metallib` targets, and 4 test suites
-├── kiln.zig & main.zig             # Workspace module & CLI (`info | bench-hw | kb | serve | qwen4 | inkling | audio`)
+├── build.zig & build_support.zig   # Unified build for `kiln`, 5 Metal 4.0 `.metallib` targets, and 5 test suites
+├── kiln.zig & main.zig             # Workspace module & CLI (`info | bench-hw | kb | check-privacy | serve | qwen4 | inkling | audio | jev`)
 ├── core/
 │   ├── metal/                      # Unified Obj-C Metal 4.0 bridge (C psoTable), MetalCtx, BufferSlice, PSO gate, NAX gemm
-│   ├── weights/                    # POSIX mmap + madvise hints, 16KiB-aligned `KILNW001` zero-copy container, SafetensorsView
+│   ├── weights/                    # POSIX mmap + madvise hints, 16KiB-aligned `KILNW001` container, SafetensorsView, GgufFile v3
 │   ├── decode/                     # Censored-survival DepthController (VL1 verify masking), ratio-of-sums SpecGovernor, Sampler
 │   ├── kv/                         # PagedKvScheduler (BF16 / Q8 / Q4 / K8V4 accounting & conservative admission)
 │   ├── serve/                      # StreamEngine & StepJobBackend contracts, global UMA ResidencyManager, probe HTTP server
@@ -147,7 +159,8 @@ kiln/
 │   ├── gateway.zig                 # Unified single-port HTTP/1.1 + SSE multi-modal gateway
 │   ├── qwen4/                      # Qwen4-35B-A3B (WY GDN + paged QSA + Host-PLE + 256E NAX MoE + MTP + DFlash2)
 │   ├── inkling/                    # Inkling 2 Mini (48-visit hybrid SWA + strip convs + NVFP4/NAX MoE + DSpark)
-│   └── audio/                      # Stable Audio 3 Medium/Small + LoRA/DoRA + YuE2-RS-FTW-4.6B + JobRunner
+│   ├── audio/                      # Stable Audio 3 Medium/Small + LoRA/DoRA + YuE2-RS-FTW-4.6B + JobRunner
+│   └── jev/                        # Jevos (`jevos-v4`) single-pass `POST /v1/systemone` decision engine + PromptTree + PAVA
 └── kb/
     ├── SKILL.md & TRAPS.md         # Physics-first roofline optimization playbook & <=30-entry trap firewall
     ├── metal4-nax/                 # Native Apple Silicon Metal 4.0 NAX technique cards

@@ -5,6 +5,7 @@ const gateway = @import("../engines/gateway.zig");
 const qwen4_cli = @import("../engines/qwen4/src/main.zig");
 const inkling_cli = @import("../engines/inkling/src/main.zig");
 const audio_cli = @import("../engines/audio/src/main.zig");
+const jev_cli = @import("../engines/jev/src/main.zig");
 
 const privacy_cli = @import("privacy_cli.zig");
 
@@ -17,6 +18,7 @@ const Command = enum {
     qwen4,
     inkling,
     audio,
+    jev,
 };
 
 const help_text =
@@ -35,9 +37,11 @@ const help_text =
     \\             [--qwen4-model DIR] [--qwen4-draft-model DIR] [--qwen4-spec off|mtp|dflash2] [--qwen4-kv bf16|q8|q4]
     \\             [--qwen4-ctx 262144] [--qwen4-max-batch 8] [--qwen4-prefix-cache 16]
     \\             [--qwen4-prefill-mode int8|bf16] [--qwen4-prefill-chunk 4096]
+    \\             [--qwen4-temperature 0.6] [--qwen4-top-p 0.95] [--qwen4-top-k 20]
     \\             [--inkling-model DIR] [--inkling-kv q4|q8|bf16] [--inkling-ctx 1048576]
     \\             [--audio-models-dir DIR] [--yue2-dir DIR] [--loras-dir DIR]
     \\             [--codec-precision fast|fp32] [--yue2-quant auto|bf16|q8_0]
+    \\             [--jev-model PATH_OR_DIR] [--jev-ctx 8192] [--jev-state-cache 16] [--jev-state-cache-tokens 8192]
     \\
     \\Dedicated Engine Subcommands (1:1 CLI & Dedicated-Port Server Cutover):
     \\  qwen4      <serve|generate|inspect|profile|bench-batch|bench-hw> [options]
@@ -46,6 +50,8 @@ const help_text =
     \\             Serves Inkling 2 Mini (1M-context looped hybrid SWA + strip convs + DSpark)
     \\  audio      <serve|generate|info|verify|bench> [options]
     \\             Serves Stable Audio 3 Medium, Stable Audio 3 Small-Music (LoRA/DoRA), and YuE2-RS-FTW-4.6B
+    \\  jev        <serve|decide|bench> [options]
+    \\             Serves Jevos (jevos-v4 / jev-*) zero-generation POST /v1/systemone typed decision model
     \\
 ;
 
@@ -76,6 +82,7 @@ fn run(init: std.process.Init) !void {
         .qwen4 => return qwen4_cli.runWithArgs(allocator, args[1..]),
         .inkling => return inkling_cli.runWithArgs(allocator, args[1..]),
         .audio => return audio_cli.runWithArgs(init, args[1..]),
+        .jev => return jev_cli.runWithArgs(init, args[1..]),
         .kb => return runKb(arena, io, args[2..], out),
         .@"check-privacy" => {
             const ok = try privacy_cli.runCli(arena, io, args[2..], out);
@@ -108,6 +115,7 @@ fn run(init: std.process.Init) !void {
                 "stable-audio-3-medium (audio)",
                 "stable-audio-3-sm-music (audio)",
                 "yue2-rs-ftw-4.6b (audio)",
+                "jevos-v4 (jev)",
             };
 
             try std.json.Stringify.value(.{
@@ -149,6 +157,7 @@ fn run(init: std.process.Init) !void {
                 .audio_models_dir = envOpt("KILN_AUDIO_MODELS_DIR") orelse "",
                 .yue2_dir = envOpt("KILN_YUE2_DIR") orelse "",
                 .loras_dir = envOpt("KILN_LORAS_DIR") orelse "",
+                .jev_model_path = envOpt("KILN_JEV_MODEL"),
             };
 
             var i: usize = 2;
@@ -180,6 +189,12 @@ fn run(init: std.process.Init) !void {
                     ucfg.qwen4_prefill_mode = qwen4_cli.specs.PrefillMode.fromString(val) orelse return error.InvalidPrefillMode;
                 } else if (std.mem.eql(u8, flag, "--qwen4-prefill-chunk")) {
                     ucfg.qwen4_prefill_chunk = try std.fmt.parseInt(u32, val, 10);
+                } else if (std.mem.eql(u8, flag, "--qwen4-temperature")) {
+                    ucfg.qwen4_temperature = try std.fmt.parseFloat(f32, val);
+                } else if (std.mem.eql(u8, flag, "--qwen4-top-p")) {
+                    ucfg.qwen4_top_p = try std.fmt.parseFloat(f32, val);
+                } else if (std.mem.eql(u8, flag, "--qwen4-top-k")) {
+                    ucfg.qwen4_top_k = try std.fmt.parseInt(u32, val, 10);
                 } else if (std.mem.eql(u8, flag, "--inkling-model")) {
                     ucfg.inkling_model_dir = val;
                 } else if (std.mem.eql(u8, flag, "--inkling-ctx")) {
@@ -196,6 +211,14 @@ fn run(init: std.process.Init) !void {
                     if (std.mem.eql(u8, val, "fp32")) ucfg.codec_precision = .fp32 else if (std.mem.eql(u8, val, "fast")) ucfg.codec_precision = .mlx_gpu_fixture else return error.InvalidCodecPrecision;
                 } else if (std.mem.eql(u8, flag, "--yue2-quant")) {
                     ucfg.yue2_quant = std.meta.stringToEnum(@import("../engines/audio/src/yue2_backend.zig").Quant, val) orelse return error.InvalidYue2Quant;
+                } else if (std.mem.eql(u8, flag, "--jev-model")) {
+                    ucfg.jev_model_path = val;
+                } else if (std.mem.eql(u8, flag, "--jev-ctx")) {
+                    ucfg.jev_ctx = try std.fmt.parseInt(u32, val, 10);
+                } else if (std.mem.eql(u8, flag, "--jev-state-cache")) {
+                    ucfg.jev_state_cache = try std.fmt.parseInt(usize, val, 10);
+                } else if (std.mem.eql(u8, flag, "--jev-state-cache-tokens")) {
+                    ucfg.jev_state_cache_tokens = try std.fmt.parseInt(usize, val, 10);
                 } else return error.UnknownFlag;
             }
 

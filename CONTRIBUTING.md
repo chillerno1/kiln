@@ -21,4 +21,11 @@ Before submitting a kernel change or new engine under `engines/<family>/`, follo
 
 ## Privacy & Repository Hygiene
 
-Never commit hardcoded local paths (`/Users/...`, `/home/...`), machine hostnames, personal identifiers, model weight blobs, or unstripped binaries. All model directories must be configured through CLI flags or `KILN_*` environment variables.
+Never commit hardcoded local paths (`/Users/...`, `/home/...`), machine hostnames, personal identifiers, model weight blobs, non-noreply commit emails, or unstripped binaries. All model directories must be configured through CLI flags or `KILN_*` environment variables.
+
+Enable the repository pre-push gate once per clone and run the privacy scanner before pushing:
+
+```sh
+git config core.hooksPath tools/hooks
+zig build check-privacy
+```

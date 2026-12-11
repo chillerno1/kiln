@@ -91,6 +91,24 @@ pub fn build(b: *std.Build) void {
     bench_hw_cmd.addArg("bench-hw");
     bench_hw_step.dependOn(&bench_hw_cmd.step);
 
+    // Zero-Metal repository privacy, secret, and noreply-identity gate (runs on any CI runner + pre-push hook)
+    {
+        const priv_mod = b.createModule(.{
+            .root_source_file = b.path("core/privacy_cli.zig"),
+            .target = target,
+            .optimize = optimize,
+        });
+        const priv_exe = b.addExecutable(.{
+            .name = "kiln-check-privacy",
+            .root_module = priv_mod,
+        });
+        const priv_run = b.addRunArtifact(priv_exe);
+        priv_run.stdio = .inherit;
+        priv_run.addPassthruArgs();
+        const priv_step = b.step("check-privacy", "Scan tracked files and git history for PII, secrets, and non-noreply authors");
+        priv_step.dependOn(&priv_run.step);
+    }
+
     // 4. Comprehensive Test Suites (`zig build test` runs core + qwen4 + inkling + audio)
     const all_tests = b.step("test", "Run core and all engine unit + live Metal 4.0 GPU tests");
 

@@ -6,10 +6,13 @@ const qwen4_cli = @import("../engines/qwen4/src/main.zig");
 const inkling_cli = @import("../engines/inkling/src/main.zig");
 const audio_cli = @import("../engines/audio/src/main.zig");
 
+const privacy_cli = @import("privacy_cli.zig");
+
 const Command = enum {
     info,
     @"bench-hw",
     kb,
+    @"check-privacy",
     serve,
     qwen4,
     inkling,
@@ -20,12 +23,14 @@ const help_text =
     \\Usage: kiln <command> [options]
     \\
     \\Core & Unified Commands:
-    \\  info       Inspect Metal 4.0 device, UMA working-set budget, PSO gates, and supported model families
-    \\  bench-hw   Run live Metal 4.0 hardware roofline probes (copy GB/s, BF16/FP16 NAX TFLOP/s, INT8 NAX TOP/s)
-    \\             [--runs 5]
-    \\  kb         Search the embedded optimization knowledge base (Metal 4.0 NAX + UMA-filtered upstream cards)
-    \\             <query...> [--all] [--limit 10] [--kb-dir ./kb]
-    \\  serve      Start the unified multi-modal HTTP/1.1 + SSE server hosting all configured models on one port
+    \\  info           Inspect Metal 4.0 device, UMA working-set budget, PSO gates, and supported model families
+    \\  bench-hw       Run live Metal 4.0 hardware roofline probes (copy GB/s, BF16/FP16 NAX TFLOP/s, INT8 NAX TOP/s)
+    \\                 [--runs 5]
+    \\  kb             Search the embedded optimization knowledge base (Metal 4.0 NAX + UMA-filtered upstream cards)
+    \\                 <query...> [--all] [--limit 10] [--kb-dir ./kb]
+    \\  check-privacy  Scan tracked files and git commit history for local paths, hostnames, secrets, and non-noreply authors
+    \\                 [--range A..B] [--no-tree] [--no-commits] [--repo DIR]
+    \\  serve          Start the unified multi-modal HTTP/1.1 + SSE server hosting all configured models on one port
     \\             [--host 127.0.0.1] [--port 8090] [--memory-cap-mib N]
     \\             [--qwen4-model DIR] [--qwen4-draft-model DIR] [--qwen4-spec off|mtp|dflash2] [--qwen4-kv bf16|q8|q4]
     \\             [--qwen4-ctx 262144] [--qwen4-max-batch 8] [--qwen4-prefix-cache 16]
@@ -72,6 +77,12 @@ fn run(init: std.process.Init) !void {
         .inkling => return inkling_cli.runWithArgs(allocator, args[1..]),
         .audio => return audio_cli.runWithArgs(init, args[1..]),
         .kb => return runKb(arena, io, args[2..], out),
+        .@"check-privacy" => {
+            const ok = try privacy_cli.runCli(arena, io, args[2..], out);
+            try out.flush();
+            if (!ok) return error.PrivacyViolationFound;
+            return;
+        },
         else => {},
     }
 

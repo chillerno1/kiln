@@ -467,3 +467,55 @@ test "Order-swapped paired A-B-B-A benchmark harness runs with non-zero SLC flus
     try std.testing.expect(res.control_median_ms > 0.0);
     try std.testing.expect(res.candidate_median_ms > 0.0);
 }
+
+test "3-gram CopyIndex & CopyPolicy context-copy drafting and zero-PII privacy scanner" {
+    const alloc = std.testing.allocator;
+
+    // 1. CopyIndex proposes exact continuation from most recent 3-gram match & reports longest suffix match_len
+    var cidx: kiln.spec.CopyIndex = .{};
+    defer cidx.deinit(alloc);
+
+    // Sequence: [10, 20, 30, 40, 50, 60, 70, 99, 10, 20, 30, 40] -> anchor at index 11 (`40`) matches pos 3 (`40`), match_len=4, proposes `[50, 60, 70, 99]`
+    const seq = [_]u32{ 10, 20, 30, 40, 50, 60, 70, 99, 10, 20, 30, 40 };
+    var drafts: [7]u32 = undefined;
+    const prop = try cidx.propose(alloc, &seq, seq.len - 1, &drafts);
+    try std.testing.expectEqual(@as(u32, 4), prop.match_len);
+    try std.testing.expectEqual(@as(u32, 7), prop.len);
+    try std.testing.expectEqualSlices(u32, &[_]u32{ 50, 60, 70, 99, 10, 20, 30 }, drafts[0..prop.len]);
+
+    // CopyPolicy selects longer chain when match_len is high (bucket 4: 33+ match) vs short 3-row MTP verify
+    var pol: kiln.spec.CopyPolicy = .{};
+    const chosen_hi = pol.chooseDepth(36, 12, 3);
+    try std.testing.expect(chosen_hi >= 6);
+    pol.recordCopyOutcome(36, chosen_hi, chosen_hi + 1);
+
+    // 2. Zero-PII & secret scanner detects violations while passing generic placeholders & noreply emails
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var clean_hits: std.ArrayList(kiln.privacy.Finding) = .empty;
+    try kiln.privacy.scanLine(arena, "doc.md:1", "Example path /Users/user/models and /home/runner/work and 100.8 tok/s", &clean_hits);
+    try std.testing.expectEqual(@as(usize, 0), clean_hits.items.len);
+
+    var bad_hits: std.ArrayList(kiln.privacy.Finding) = .empty;
+    const bad_home = "/" ++ "Users/" ++ "jdoe/secret";
+    const bad_mdns = "workstation-01" ++ ".local";
+    const bad_ts = "100." ++ "94.12.5";
+    const bad_tok = "sk-" ++ "proj-1234567890abcdefghijklmnop";
+    try kiln.privacy.scanLine(arena, "leak.txt:1", bad_home, &bad_hits);
+    try kiln.privacy.scanLine(arena, "leak.txt:2", bad_mdns, &bad_hits);
+    try kiln.privacy.scanLine(arena, "leak.txt:3", bad_ts, &bad_hits);
+    try kiln.privacy.scanLine(arena, "leak.txt:4", bad_tok, &bad_hits);
+    try std.testing.expectEqual(@as(usize, 4), bad_hits.items.len);
+    try std.testing.expectEqual(kiln.privacy.Rule.user_home_path, bad_hits.items[0].rule);
+    try std.testing.expectEqual(kiln.privacy.Rule.mdns_host, bad_hits.items[1].rule);
+    try std.testing.expectEqual(kiln.privacy.Rule.tailscale_ip, bad_hits.items[2].rule);
+    try std.testing.expectEqual(kiln.privacy.Rule.secret_api_token, bad_hits.items[3].rule);
+
+    try std.testing.expect(kiln.privacy.isAllowedCommitEmail("17304934+chillerno1@users.noreply.github.com", false));
+    try std.testing.expect(kiln.privacy.isAllowedCommitEmail("dependabot[bot]@users.noreply.github.com", false));
+    try std.testing.expect(kiln.privacy.isAllowedCommitEmail("noreply@github.com", true));
+    try std.testing.expect(!kiln.privacy.isAllowedCommitEmail("noreply@github.com", false));
+    try std.testing.expect(!kiln.privacy.isAllowedCommitEmail("dev@example.com", false));
+}

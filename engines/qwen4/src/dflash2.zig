@@ -326,22 +326,22 @@ pub const DFlash2Engine = struct {
 
     pub fn deinit(self: *DFlash2Engine) void {
         const bufs = [_]*metal.Q4MetalBuf{
-            self.k_ring,         self.v_ring,
-            self.ctx_fc_buf,     self.ctx_norm_buf,
-            self.ctx_k_buf,      self.ctx_v_buf,
-            self.tok_ids_buf,    self.pos_buf,
-            self.res_buf,        self.h_buf,
-            self.h_conv_buf,     self.conv_proj_buf,
-            self.conv_d1_buf,    self.q_buf,
-            self.k_blk_buf,      self.v_blk_buf,
-            self.attn_out_buf,   self.o_out_buf,
-            self.split_o_buf,    self.split_ml_buf,
-            self.mlp_g_buf,      self.mlp_u_buf,
-            self.mlp_act_buf,    self.mlp_out_buf,
-            self.lm_xsum_buf,    self.logits_buf,
-            self.topk_pv_buf,    self.topk_pi_buf,
-            self.cand_ids_buf,   self.cand_vals_buf,
-            self.h_proj_buf,     self.draft_tokens_buf,
+            self.k_ring,       self.v_ring,
+            self.ctx_fc_buf,   self.ctx_norm_buf,
+            self.ctx_k_buf,    self.ctx_v_buf,
+            self.tok_ids_buf,  self.pos_buf,
+            self.res_buf,      self.h_buf,
+            self.h_conv_buf,   self.conv_proj_buf,
+            self.conv_d1_buf,  self.q_buf,
+            self.k_blk_buf,    self.v_blk_buf,
+            self.attn_out_buf, self.o_out_buf,
+            self.split_o_buf,  self.split_ml_buf,
+            self.mlp_g_buf,    self.mlp_u_buf,
+            self.mlp_act_buf,  self.mlp_out_buf,
+            self.lm_xsum_buf,  self.logits_buf,
+            self.topk_pv_buf,  self.topk_pi_buf,
+            self.cand_ids_buf, self.cand_vals_buf,
+            self.h_proj_buf,   self.draft_tokens_buf,
         };
         for (bufs) |b| metal.q4_metal_buf_free(b);
         self.weights.deinit();
@@ -391,7 +391,9 @@ pub const DFlash2Engine = struct {
     }
 
     /// Project captured target taps `[n_tokens, 5*2048]` via `fc -> hidden_norm`,
-    /// then materialize K/V into all 5 draft layers' sliding-window ring buffers at `positions_buf[0..n_tokens]`.
+    /// then materialize K/V into all 5 draft layers' sliding-window ring buffers at `positions_buf`.
+    /// Automatically clamps to the tail `window_size` (`2,048`) rows so a single parallel GPU launch
+    /// never races two rows (`pos` and `pos + 2048`) onto the same `pos % window_size` ring slot.
     pub fn encodeContextKvAppend(
         self: *const DFlash2Engine,
         taps_buf: *metal.Q4MetalBuf,
@@ -399,24 +401,45 @@ pub const DFlash2Engine = struct {
         n_tokens: u32,
         slot_id: u16,
     ) void {
-        if (n_tokens == 0) return;
+        self.encodeContextKvAppendSlice(taps_buf, positions_buf, 0, n_tokens, slot_id);
+    }
+
+    /// Project a slice `taps_buf[start_row .. start_row + row_count]` (further clamped to at most
+    /// the tail `window_size` rows) into all 5 draft layers' sliding-window ring buffers.
+    pub fn encodeContextKvAppendSlice(
+        self: *const DFlash2Engine,
+        taps_buf: *metal.Q4MetalBuf,
+        positions_buf: *metal.Q4MetalBuf,
+        start_row: u32,
+        row_count: u32,
+        slot_id: u16,
+    ) void {
+        if (row_count == 0) return;
+        const win: u32 = @intCast(DFlash2Arch.window_size);
+        const extra_skip: u32 = if (row_count > win) row_count - win else 0;
+        const eff_start: usize = @as(usize, start_row) + @as(usize, extra_skip);
+        const eff_tokens: u32 = row_count - extra_skip;
+
         const wb = self.weights.gpu_buf;
         const H: u32 = DFlash2Arch.hidden_size;
+        const tap_row_bytes: usize = DFlash2Arch.num_taps * DFlash2Arch.hidden_size * 2;
+        const taps_off: usize = eff_start * tap_row_bytes;
+        const pos_off: usize = eff_start * @sizeOf(u32);
 
         // 1. fc [2048, 10240] + hidden_norm (plain RMSNorm)
-        self.encodeBf16Matmul(taps_buf, 0, self.weights.fc, self.ctx_fc_buf, 0, n_tokens, H, DFlash2Arch.num_taps * H);
-        const p_rms = metal.Q4RmsNormParams{ .rows = n_tokens, .dim = H, .group_size = H, .eps = DFlash2Arch.rms_norm_eps };
+        self.encodeBf16Matmul(taps_buf, taps_off, self.weights.fc, self.ctx_fc_buf, 0, eff_tokens, H, DFlash2Arch.num_taps * H);
+        const p_rms = metal.Q4RmsNormParams{ .rows = eff_tokens, .dim = H, .group_size = H, .eps = DFlash2Arch.rms_norm_eps };
         metal.q4_metal_set_buf(self.ctx, self.ctx_fc_buf, 0, 0);
         metal.q4_metal_set_buf(self.ctx, wb, self.weights.hidden_norm, 1);
         metal.q4_metal_set_buf(self.ctx, self.ctx_norm_buf, 0, 2);
         metal.q4_metal_set_bytes(self.ctx, &p_rms, @sizeOf(metal.Q4RmsNormParams), 3);
-        metal.q4_metal_dispatch_threadgroups(self.ctx, self.k.group_rms, 1, n_tokens, 1, 256, 1, 1);
+        metal.q4_metal_dispatch_threadgroups(self.ctx, self.k.group_rms, 1, eff_tokens, 1, 256, 1, 1);
 
         // 2. Per-layer K/V proj + k_norm + RoPE -> sliding-window ring buffer
         const slot_stride = DFlash2Arch.window_size * DFlash2Arch.kv_dim * 2;
         const layer_stride = @as(usize, self.max_slots) * slot_stride;
         const p_attn = metal.Q4DflashAttnParams{
-            .n_tokens = n_tokens,
+            .n_tokens = eff_tokens,
             .block_size = DFlash2Arch.block_size,
             .n_heads = DFlash2Arch.num_heads,
             .n_kv_heads = DFlash2Arch.num_kv_heads,
@@ -431,8 +454,8 @@ pub const DFlash2Engine = struct {
         };
         for (0..DFlash2Arch.num_layers) |l| {
             const lr = self.weights.layers[l];
-            self.encodeBf16Matmul(self.ctx_norm_buf, 0, lr.k_proj, self.ctx_k_buf, 0, n_tokens, DFlash2Arch.kv_dim, H);
-            self.encodeBf16Matmul(self.ctx_norm_buf, 0, lr.v_proj, self.ctx_v_buf, 0, n_tokens, DFlash2Arch.kv_dim, H);
+            self.encodeBf16Matmul(self.ctx_norm_buf, 0, lr.k_proj, self.ctx_k_buf, 0, eff_tokens, DFlash2Arch.kv_dim, H);
+            self.encodeBf16Matmul(self.ctx_norm_buf, 0, lr.v_proj, self.ctx_v_buf, 0, eff_tokens, DFlash2Arch.kv_dim, H);
 
             const ring_off = l * layer_stride + @as(usize, slot_id) * slot_stride;
             metal.q4_metal_set_buf(self.ctx, self.ctx_k_buf, 0, 0);
@@ -440,9 +463,9 @@ pub const DFlash2Engine = struct {
             metal.q4_metal_set_buf(self.ctx, wb, lr.k_norm, 2);
             metal.q4_metal_set_buf(self.ctx, self.k_ring, ring_off, 3);
             metal.q4_metal_set_buf(self.ctx, self.v_ring, ring_off, 4);
-            metal.q4_metal_set_buf(self.ctx, positions_buf, 0, 5);
+            metal.q4_metal_set_buf(self.ctx, positions_buf, pos_off, 5);
             metal.q4_metal_set_bytes(self.ctx, &p_attn, @sizeOf(metal.Q4DflashAttnParams), 6);
-            metal.q4_metal_dispatch_threadgroups(self.ctx, self.k.ctx_kv_write, DFlash2Arch.num_kv_heads, n_tokens, 1, 32, 1, 1);
+            metal.q4_metal_dispatch_threadgroups(self.ctx, self.k.ctx_kv_write, DFlash2Arch.num_kv_heads, eff_tokens, 1, 32, 1, 1);
         }
     }
 
@@ -682,3 +705,213 @@ pub const DFlash2Engine = struct {
         @memcpy(out, p[0..DFlash2Arch.num_proposals]);
     }
 };
+
+fn testF32ToBf16(x: f32) u16 {
+    const bits: u32 = @bitCast(x);
+    const rounding: u32 = 0x7FFF + ((bits >> 16) & 1);
+    return @intCast((bits +% rounding) >> 16);
+}
+
+fn testDetBf16(idx: usize) u16 {
+    var x: u64 = (@as(u64, idx) +% 1) *% 0x9E3779B97F4A7C15;
+    x = (x ^ (x >> 30)) *% 0xBF58476D1CE4E5B9;
+    x = (x ^ (x >> 27)) *% 0x94D049BB133111EB;
+    const u: f32 = @as(f32, @floatFromInt((x >> 40) & 0xFFFFFF)) / 16777216.0;
+    return testF32ToBf16((u - 0.5) * 0.25);
+}
+
+test "DFlash2Engine.encodeContextKvAppend clamps >window_size prefill chunks without ring WAW race" {
+    const paths = [_][:0]const u8{
+        "zig-out/bin/kiln_qwen4.metallib",
+        "./kiln_qwen4.metallib",
+    };
+    var ctx_opt: ?*metal.Q4MetalCtx = null;
+    for (paths) |p| {
+        if (safetensors.fileExists(p)) {
+            ctx_opt = metal.q4_metal_init(p.ptr);
+            if (ctx_opt != null) break;
+        }
+    }
+    const ctx = ctx_opt orelse return error.MetallibNotFound;
+    defer metal.q4_metal_free(ctx);
+
+    const k = try DFlashKernels.load(ctx);
+    const H = DFlash2Arch.hidden_size;
+    const KV = DFlash2Arch.kv_dim;
+    const NT = DFlash2Arch.num_taps;
+    const W = DFlash2Arch.window_size;
+
+    // Build minimal synthetic BF16 weights needed by `encodeContextKvAppendSlice`:
+    // `fc [2048, 10240]`, `hidden_norm [2048]`, and 5 layers of `k_proj`, `v_proj`, `k_norm`.
+    var cur: usize = 0;
+    const bump = struct {
+        fn next(c: *usize, bytes: usize) usize {
+            const aligned = (c.* + 255) & ~@as(usize, 255);
+            c.* = aligned + bytes;
+            return aligned;
+        }
+    }.next;
+
+    var w: DFlash2Weights = undefined;
+    w.fc = bump(&cur, H * (NT * H) * 2);
+    w.hidden_norm = bump(&cur, H * 2);
+    w.final_norm = 0;
+    w.sel_hidden_proj = 0;
+    w.sel_pred_cb = 0;
+    w.sel_succ_cb = 0;
+    for (0..DFlash2Arch.num_layers) |l| {
+        var lr: DFlash2LayerRef = std.mem.zeroes(DFlash2LayerRef);
+        lr.k_proj = bump(&cur, KV * H * 2);
+        lr.v_proj = bump(&cur, KV * H * 2);
+        lr.k_norm = bump(&cur, DFlash2Arch.head_dim * 2);
+        w.layers[l] = lr;
+    }
+    w.total_bytes = (cur + 4095) & ~@as(usize, 4095);
+    w.gpu_buf = metal.q4_metal_alloc_shared(ctx, w.total_bytes) orelse return error.MetalAllocFailed;
+    defer metal.q4_metal_buf_free(w.gpu_buf);
+
+    const wp: [*]u16 = @ptrCast(@alignCast(metal.q4_metal_buf_ptr(w.gpu_buf).?));
+    for (0..w.total_bytes / 2) |i| wp[i] = testDetBf16(i + 17);
+
+    const max_rows: usize = 5000;
+    const ring_elems: usize = DFlash2Arch.num_layers * W * KV;
+    const ring_bytes: usize = ring_elems * 2;
+    const dummy = try DFlash2Engine.allocShared(ctx, 64);
+    defer metal.q4_metal_buf_free(dummy);
+
+    var df = DFlash2Engine{
+        .ctx = ctx,
+        .k = k,
+        .weights = w,
+        .max_slots = 1,
+        .max_ctx_rows = @intCast(max_rows),
+        .k_ring = try DFlash2Engine.allocZero(ctx, ring_bytes),
+        .v_ring = try DFlash2Engine.allocZero(ctx, ring_bytes),
+        .ctx_fc_buf = try DFlash2Engine.allocShared(ctx, W * H * 2),
+        .ctx_norm_buf = try DFlash2Engine.allocShared(ctx, W * H * 2),
+        .ctx_k_buf = try DFlash2Engine.allocShared(ctx, W * KV * 2),
+        .ctx_v_buf = try DFlash2Engine.allocShared(ctx, W * KV * 2),
+        .tok_ids_buf = dummy,
+        .pos_buf = dummy,
+        .res_buf = dummy,
+        .h_buf = dummy,
+        .h_conv_buf = dummy,
+        .conv_proj_buf = dummy,
+        .conv_d1_buf = dummy,
+        .q_buf = dummy,
+        .k_blk_buf = dummy,
+        .v_blk_buf = dummy,
+        .attn_out_buf = dummy,
+        .o_out_buf = dummy,
+        .split_o_buf = dummy,
+        .split_ml_buf = dummy,
+        .mlp_g_buf = dummy,
+        .mlp_u_buf = dummy,
+        .mlp_act_buf = dummy,
+        .mlp_out_buf = dummy,
+        .lm_xsum_buf = dummy,
+        .logits_buf = dummy,
+        .topk_pv_buf = dummy,
+        .topk_pi_buf = dummy,
+        .cand_ids_buf = dummy,
+        .cand_vals_buf = dummy,
+        .h_proj_buf = dummy,
+        .draft_tokens_buf = dummy,
+    };
+    defer {
+        metal.q4_metal_buf_free(df.k_ring);
+        metal.q4_metal_buf_free(df.v_ring);
+        metal.q4_metal_buf_free(df.ctx_fc_buf);
+        metal.q4_metal_buf_free(df.ctx_norm_buf);
+        metal.q4_metal_buf_free(df.ctx_k_buf);
+        metal.q4_metal_buf_free(df.ctx_v_buf);
+    }
+
+    const taps_buf = try DFlash2Engine.allocShared(ctx, max_rows * NT * H * 2);
+    defer metal.q4_metal_buf_free(taps_buf);
+    const pos_buf = try DFlash2Engine.allocShared(ctx, max_rows * 4);
+    defer metal.q4_metal_buf_free(pos_buf);
+
+    // Ensure rows `r` and `r + 2048` have strongly distinct values so any stale/racy ring write fails loudly.
+    const tp: [*]u16 = @ptrCast(@alignCast(metal.q4_metal_buf_ptr(taps_buf).?));
+    const pp: [*]u32 = @ptrCast(@alignCast(metal.q4_metal_buf_ptr(pos_buf).?));
+    for (0..max_rows) |r| {
+        pp[r] = @intCast(r);
+        const row_bias: f32 = if (r < W) -0.9 else 0.9;
+        for (0..NT * H) |d| {
+            const base = testDetBf16(r * 131 + d);
+            const bf: f32 = @bitCast(@as(u32, base) << 16);
+            tp[r * NT * H + d] = testF32ToBf16(bf + row_bias);
+        }
+    }
+
+    const alloc = std.testing.allocator;
+    const ref_k = try alloc.alloc(u16, ring_elems);
+    defer alloc.free(ref_k);
+    const ref_v = try alloc.alloc(u16, ring_elems);
+    defer alloc.free(ref_v);
+
+    const kr_ptr: [*]u16 = @ptrCast(@alignCast(metal.q4_metal_buf_ptr(df.k_ring).?));
+    const vr_ptr: [*]u16 = @ptrCast(@alignCast(metal.q4_metal_buf_ptr(df.v_ring).?));
+
+    // Case 1: Single 4,096-token chunk (`2 * window_size`) vs 4 sequential 1,024-token chunks.
+    @memset(kr_ptr[0..ring_elems], 0);
+    @memset(vr_ptr[0..ring_elems], 0);
+    for (0..4) |ci| {
+        metal.q4_metal_begin(ctx, 0);
+        df.encodeContextKvAppendSlice(taps_buf, pos_buf, @intCast(ci * 1024), 1024, 0);
+        _ = metal.q4_metal_commit_wait(ctx);
+    }
+    @memcpy(ref_k, kr_ptr[0..ring_elems]);
+    @memcpy(ref_v, vr_ptr[0..ring_elems]);
+
+    @memset(kr_ptr[0..ring_elems], 0);
+    @memset(vr_ptr[0..ring_elems], 0);
+    metal.q4_metal_begin(ctx, 0);
+    df.encodeContextKvAppend(taps_buf, pos_buf, 4096, 0);
+    _ = metal.q4_metal_commit_wait(ctx);
+    try std.testing.expectEqualSlices(u16, ref_k, kr_ptr[0..ring_elems]);
+    try std.testing.expectEqualSlices(u16, ref_v, vr_ptr[0..ring_elems]);
+
+    // Case 2: Unaligned odd chunk `n_tokens = 2,051` (`skip = 3`, `pos_off = 12` bytes) vs `1,000 + 1,051`.
+    @memset(kr_ptr[0..ring_elems], 0);
+    @memset(vr_ptr[0..ring_elems], 0);
+    metal.q4_metal_begin(ctx, 0);
+    df.encodeContextKvAppendSlice(taps_buf, pos_buf, 0, 1000, 0);
+    _ = metal.q4_metal_commit_wait(ctx);
+    metal.q4_metal_begin(ctx, 0);
+    df.encodeContextKvAppendSlice(taps_buf, pos_buf, 1000, 1051, 0);
+    _ = metal.q4_metal_commit_wait(ctx);
+    @memcpy(ref_k, kr_ptr[0..ring_elems]);
+    @memcpy(ref_v, vr_ptr[0..ring_elems]);
+
+    @memset(kr_ptr[0..ring_elems], 0);
+    @memset(vr_ptr[0..ring_elems], 0);
+    metal.q4_metal_begin(ctx, 0);
+    df.encodeContextKvAppend(taps_buf, pos_buf, 2051, 0);
+    _ = metal.q4_metal_commit_wait(ctx);
+    try std.testing.expectEqualSlices(u16, ref_k, kr_ptr[0..ring_elems]);
+    try std.testing.expectEqualSlices(u16, ref_v, vr_ptr[0..ring_elems]);
+
+    // Case 3: Multi-chunk `5,000`-token `prefillSlot` schedule (`4,096 + 904` -> tail `1,144 + 904`) vs `5 x 1,000`.
+    @memset(kr_ptr[0..ring_elems], 0);
+    @memset(vr_ptr[0..ring_elems], 0);
+    for (0..5) |ci| {
+        metal.q4_metal_begin(ctx, 0);
+        df.encodeContextKvAppendSlice(taps_buf, pos_buf, @intCast(ci * 1000), 1000, 0);
+        _ = metal.q4_metal_commit_wait(ctx);
+    }
+    @memcpy(ref_k, kr_ptr[0..ring_elems]);
+    @memcpy(ref_v, vr_ptr[0..ring_elems]);
+
+    @memset(kr_ptr[0..ring_elems], 0);
+    @memset(vr_ptr[0..ring_elems], 0);
+    metal.q4_metal_begin(ctx, 0);
+    df.encodeContextKvAppendSlice(taps_buf, pos_buf, 4096 - 1144, 1144, 0);
+    _ = metal.q4_metal_commit_wait(ctx);
+    metal.q4_metal_begin(ctx, 0);
+    df.encodeContextKvAppendSlice(taps_buf, pos_buf, 4096, 904, 0);
+    _ = metal.q4_metal_commit_wait(ctx);
+    try std.testing.expectEqualSlices(u16, ref_k, kr_ptr[0..ring_elems]);
+    try std.testing.expectEqualSlices(u16, ref_v, vr_ptr[0..ring_elems]);
+}

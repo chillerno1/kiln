@@ -35,3 +35,13 @@ Do **not** re-attempt these killed levers or walk into these Silent-Bug traps un
     - Speech LMs with narrow (`~0.4` logit) PAD-vs-end-of-phrase margins collapse under BF16 rounding; promote the final audio projection head to FP32.
 14. **Zig `0.17.1` Mixed `-fstrip` Across Test Submodules**:
     - Importing a `.strip = true` submodule into a `.strip = false` `addTest` binary triggers a Zig `0.17.1` compiler SEGV. Always build test root modules with `strip = false` (`build_support.createMetalModule(..., false, ...)`).
+15. **Parallel Sliding-Window Ring Append With `M > window_size`** *(DFlash2 / SWA Ring WAW Race)*:
+    - Dispatching `M > window_size` prefill rows into `ring[pos % window_size]` in a single GPU launch races older (`pos`) and newer (`pos + window_size`) rows onto the same ring slot; target verification masks the bug in token-accuracy tests while silently halving draft acceptance (`3.9 -> 1.9 tok/cycle`). Always clamp/slice ring appends to the tail `min(M, window_size)` rows (`DFlash2Engine.encodeContextKvAppendSlice`) and skip tap capture on chunks with `remaining_after >= window_size`.
+16. **MSL `sign()` Intrinsic Bug on Apple M6 GPUs** *(Hardware/Compiler Trap)*:
+    - Metal's `sign(x)` intrinsic returns incorrect values on Apple M6 GPUs. Never call `sign(x)` in `.metal` shaders; use explicit ternary comparisons `(x > 0.0f ? 1.0f : (x < 0.0f ? -1.0f : 0.0f))` or `copysign`.
+17. **Cross-macOS-Major Precompiled NAX `.metallib` Execution** *(macOS 26 vs 27 Toolchain Trap)*:
+    - Metal 4.0 NAX (`matmul2d`) shader libraries compiled with the macOS 26 toolchain silently compute wrong logits when executed on macOS 27 at prefill chunks `>= 256` rows. Always compile `.metallib` artifacts on the target macOS major version.
+18. **Unit Attention Scale (`scale = 1.0`) With Per-Head `Q8` KV Cache** *(Numerics Trap)*:
+    - Models using L2/RMS-normalized Q/K with unit attention scale (`scale = 1.0` instead of `1/sqrt(head_dim)`, e.g. Gemma-4) amplify INT8 key quantization error ~20× (`KL ~ 1.96`, top-1 flips). Keep keys in `BF16` (`K16V8` or per-channel scaled) on unit-scale attention layers.
+19. **Uniform Naive 4-Bit Quantization on `Qwen4-35B-A3B`** *(Checkpoint Trap)*:
+    - Naive uniform 4-bit conversions without mixed-precision sensitive projections and PLE multipliers degrade `Qwen4-35B-A3B` to `KL ~ 0.36` vs BF16 (versus `KL ~ 0.016` BF16 floor and `KL ~ 0.033–0.040` on `oQ4e-mtp` / mixed 4-8 bit recipes).

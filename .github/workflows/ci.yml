@@ -25,6 +25,6 @@ jobs:
         run: |
           zig fmt --check build.zig build_support.zig kiln.zig main.zig core engines/gateway.zig engines/registry.zig
 
-      - name: Verify zero hardcoded local home paths
+      - name: Enforce zero PII, secrets, and non-noreply commit identities
         run: |
-          ! git grep -nI -E '(/Users/[a-zA-Z0-9_-]+|/home/[a-zA-Z0-9_-]+)' -- ':!kb/upstream/**' ':!.github/workflows/ci.yml'
+          zig build check-privacy

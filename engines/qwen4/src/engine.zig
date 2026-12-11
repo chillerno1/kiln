@@ -2091,16 +2091,29 @@ pub const Engine = struct {
                 ple_p,
             );
             const max_pos: u32 = chunk_start_pos + @as(u32, @intCast(chunk)) - 1;
+            const rem_after: usize = tokens.len - (offset + chunk);
+            const df_win: usize = dflash2_mod.DFlash2Arch.window_size;
+            const need_df_chunk: bool = has_df and (rem_after < df_win);
 
             metal.q4_metal_begin(self.ctx, 0);
             self.encodeFullForward(@intCast(chunk), slot_id, false, max_pos, if (is_last) 1 else 0, .{
                 .state_src_bank = bank,
                 .state_dst_bank = bank,
-                .capture_dflash_taps = has_df,
+                .capture_dflash_taps = need_df_chunk,
                 .capture_mtp_hidden = has_mtp,
             });
-            if (self.dflash2) |*df| {
-                df.encodeContextKvAppend(self.dflash_taps_buf.?, self.token_pos_buf, @intCast(chunk), slot_id);
+            if (need_df_chunk) {
+                if (self.dflash2) |*df| {
+                    const keep_rows: usize = @min(chunk, df_win - rem_after);
+                    const skip_rows: usize = chunk - keep_rows;
+                    df.encodeContextKvAppendSlice(
+                        self.dflash_taps_buf.?,
+                        self.token_pos_buf,
+                        @intCast(skip_rows),
+                        @intCast(keep_rows),
+                        slot_id,
+                    );
+                }
             }
             total_ms += metal.q4_metal_commit_wait(self.ctx);
 

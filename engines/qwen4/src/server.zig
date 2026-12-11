@@ -55,6 +55,311 @@ pub const ParsedToolCall = struct {
     arguments_json: []u8,
 };
 
+pub const IncompleteToolCall = struct {
+    index: usize,
+    id: []const u8,
+    name: []const u8,
+};
+
+pub const ToolDeltaEvent = union(enum) {
+    header: struct {
+        id: []const u8,
+        name: []const u8,
+    },
+    args_piece: []const u8,
+};
+
+/// Incremental streaming parser for Qwen4 `<tool_call><function=NAME><parameter=KEY>\nVAL\n</parameter></function></tool_call>`.
+/// Emits `function.name` as soon as `<function=NAME>` closes, streams declared string parameter values live as tokens
+/// arrive (with a 14-byte lookahead to strip the trailing `[\r]\n` before `</parameter>`), and leaves truncated calls
+/// unclosed when `max_tokens` cuts generation off before `</tool_call>`.
+pub const QwenToolDeltaStreamer = struct {
+    const Phase = enum {
+        wait_fn_name,
+        between_params,
+        skip_param_lead_nl,
+        stream_str_val,
+        buffer_any_val,
+        done_fn,
+        fallback_raw,
+    };
+
+    in_call: bool = false,
+    phase: Phase = .wait_fn_name,
+    req_id: u64 = 0,
+    tc_idx: usize = 0,
+    buf: std.ArrayList(u8) = .empty,
+    cursor: usize = 0,
+    header_sent: bool = false,
+    call_id: []const u8 = "",
+    fn_name: []const u8 = "",
+    param_count: usize = 0,
+    cur_key: []const u8 = "",
+    cur_is_string: bool = false,
+    streamed_val_off: usize = 0,
+
+    pub fn beginCall(self: *QwenToolDeltaStreamer, req_id: u64, tc_idx: usize) void {
+        self.in_call = true;
+        self.phase = .wait_fn_name;
+        self.req_id = req_id;
+        self.tc_idx = tc_idx;
+        self.buf.clearRetainingCapacity();
+        self.cursor = 0;
+        self.header_sent = false;
+        self.call_id = "";
+        self.fn_name = "";
+        self.param_count = 0;
+        self.cur_key = "";
+        self.cur_is_string = false;
+        self.streamed_val_off = 0;
+    }
+
+    pub fn incompleteInfo(self: *const QwenToolDeltaStreamer) ?IncompleteToolCall {
+        if (!self.in_call) return null;
+        return .{
+            .index = self.tc_idx,
+            .id = self.call_id,
+            .name = self.fn_name,
+        };
+    }
+
+    fn findParamClose(haystack: []const u8, from: usize) ?struct { pos: usize, is_param_tag: bool } {
+        const p_close = std.mem.indexOfPos(u8, haystack, from, "</parameter>");
+        const f_close = std.mem.indexOfPos(u8, haystack, from, "</function>");
+        if (p_close != null and (f_close == null or p_close.? <= f_close.?)) {
+            return .{ .pos = p_close.?, .is_param_tag = true };
+        }
+        if (f_close) |fc| {
+            return .{ .pos = fc, .is_param_tag = false };
+        }
+        return null;
+    }
+
+    fn trimSingleTrailingCrLf(buf: []const u8, floor: usize, close_pos: usize) usize {
+        var v_end = close_pos;
+        if (v_end > floor and buf[v_end - 1] == '\n') v_end -= 1;
+        if (v_end > floor and buf[v_end - 1] == '\r') v_end -= 1;
+        return v_end;
+    }
+
+    fn emitBufferedAnyParam(
+        self: *QwenToolDeltaStreamer,
+        alloc: std.mem.Allocator,
+        val_raw: []const u8,
+        events: *std.ArrayList(ToolDeltaEvent),
+    ) !void {
+        var piece: std.ArrayList(u8) = .empty;
+        try piece.append(alloc, if (self.param_count == 0) '{' else ',');
+        try appendJsonString(alloc, &piece, self.cur_key);
+        try piece.append(alloc, ':');
+
+        const val_trim = std.mem.trim(u8, val_raw, " \t\r\n");
+        var is_valid_json = false;
+        if (val_trim.len > 0) {
+            if (std.json.parseFromSlice(std.json.Value, alloc, val_trim, .{})) |pv| {
+                pv.deinit();
+                is_valid_json = true;
+            } else |_| {}
+        }
+        if (is_valid_json) {
+            try piece.appendSlice(alloc, val_trim);
+        } else {
+            try appendJsonString(alloc, &piece, val_raw);
+        }
+        try events.append(alloc, .{ .args_piece = try piece.toOwnedSlice(alloc) });
+        self.param_count += 1;
+    }
+
+    pub fn feed(
+        self: *QwenToolDeltaStreamer,
+        alloc: std.mem.Allocator,
+        raw: []const u8,
+        string_params: []const ToolStringParam,
+        events: *std.ArrayList(ToolDeltaEvent),
+    ) !void {
+        if (!self.in_call or raw.len == 0) return;
+        try self.buf.appendSlice(alloc, raw);
+
+        while (true) {
+            const items = self.buf.items;
+            switch (self.phase) {
+                .done_fn, .fallback_raw => break,
+                .wait_fn_name => {
+                    const rem = items[self.cursor..];
+                    const trimmed = std.mem.trimStart(u8, rem, " \t\r\n");
+                    if (trimmed.len > 0 and trimmed[0] == '{') {
+                        self.phase = .fallback_raw;
+                        break;
+                    }
+                    const rel_fn = std.mem.indexOf(u8, rem, "<function=") orelse break;
+                    const name_start = self.cursor + rel_fn + "<function=".len;
+                    const name_end = std.mem.indexOfScalarPos(u8, items, name_start, '>') orelse break;
+                    const fn_name = std.mem.trim(u8, items[name_start..name_end], " \t\r\n");
+                    if (fn_name.len == 0) {
+                        self.phase = .fallback_raw;
+                        break;
+                    }
+                    self.fn_name = try alloc.dupe(u8, fn_name);
+                    self.call_id = try std.fmt.allocPrint(alloc, "call_{d}_{d}", .{ self.req_id, self.tc_idx });
+                    self.header_sent = true;
+                    try events.append(alloc, .{ .header = .{ .id = self.call_id, .name = self.fn_name } });
+                    self.cursor = name_end + 1;
+                    self.phase = .between_params;
+                },
+                .between_params => {
+                    const rem = items[self.cursor..];
+                    const rel_p = std.mem.indexOf(u8, rem, "<parameter=");
+                    const rel_f = std.mem.indexOf(u8, rem, "</function>");
+                    if (rel_f != null and (rel_p == null or rel_f.? < rel_p.?)) {
+                        self.cursor += rel_f.?;
+                        self.phase = .done_fn;
+                        break;
+                    }
+                    const p_off = rel_p orelse break;
+                    const k_start = self.cursor + p_off + "<parameter=".len;
+                    const k_end = std.mem.indexOfScalarPos(u8, items, k_start, '>') orelse break;
+                    self.cur_key = try alloc.dupe(u8, std.mem.trim(u8, items[k_start..k_end], " \t\r\n"));
+                    self.cur_is_string = isDeclaredStringParam(string_params, self.fn_name, self.cur_key);
+                    self.cursor = k_end + 1;
+                    self.phase = .skip_param_lead_nl;
+                },
+                .skip_param_lead_nl => {
+                    if (self.cursor >= items.len) break;
+                    if (items[self.cursor] == '\r') {
+                        if (self.cursor + 1 >= items.len) break;
+                        self.cursor += 1;
+                        if (items[self.cursor] == '\n') self.cursor += 1;
+                    } else if (items[self.cursor] == '\n') {
+                        self.cursor += 1;
+                    }
+                    if (self.cur_is_string) {
+                        var pfx: std.ArrayList(u8) = .empty;
+                        try pfx.append(alloc, if (self.param_count == 0) '{' else ',');
+                        try appendJsonString(alloc, &pfx, self.cur_key);
+                        try pfx.appendSlice(alloc, ":\"");
+                        try events.append(alloc, .{ .args_piece = try pfx.toOwnedSlice(alloc) });
+                        self.streamed_val_off = self.cursor;
+                        self.phase = .stream_str_val;
+                    } else {
+                        self.phase = .buffer_any_val;
+                    }
+                },
+                .stream_str_val => {
+                    if (findParamClose(items, self.cursor)) |cl| {
+                        const v_end = trimSingleTrailingCrLf(items, self.cursor, cl.pos);
+                        var tail_piece: std.ArrayList(u8) = .empty;
+                        if (v_end > self.streamed_val_off) {
+                            try appendJsonEscapedInner(alloc, &tail_piece, items[self.streamed_val_off..v_end]);
+                        }
+                        try tail_piece.append(alloc, '"');
+                        try events.append(alloc, .{ .args_piece = try tail_piece.toOwnedSlice(alloc) });
+                        self.param_count += 1;
+                        if (cl.is_param_tag) {
+                            self.cursor = cl.pos + "</parameter>".len;
+                            self.phase = .between_params;
+                        } else {
+                            self.cursor = cl.pos;
+                            self.phase = .done_fn;
+                        }
+                        continue;
+                    }
+                    // Hold back 14 bytes (`\r\n</parameter>`) so trailing CR/LF or partial tag bytes never leak early.
+                    const holdback: usize = "</parameter>".len + 2;
+                    if (items.len > self.streamed_val_off + holdback) {
+                        const safe_slice = items[self.streamed_val_off .. items.len - holdback];
+                        const valid_n = utf8CompletePrefixLen(safe_slice);
+                        if (valid_n > 0) {
+                            var mid_piece: std.ArrayList(u8) = .empty;
+                            try appendJsonEscapedInner(alloc, &mid_piece, safe_slice[0..valid_n]);
+                            try events.append(alloc, .{ .args_piece = try mid_piece.toOwnedSlice(alloc) });
+                            self.streamed_val_off += valid_n;
+                        }
+                    }
+                    break;
+                },
+                .buffer_any_val => {
+                    const cl = findParamClose(items, self.cursor) orelse break;
+                    const v_end = trimSingleTrailingCrLf(items, self.cursor, cl.pos);
+                    try self.emitBufferedAnyParam(alloc, items[self.cursor..v_end], events);
+                    if (cl.is_param_tag) {
+                        self.cursor = cl.pos + "</parameter>".len;
+                        self.phase = .between_params;
+                    } else {
+                        self.cursor = cl.pos;
+                        self.phase = .done_fn;
+                    }
+                },
+            }
+        }
+    }
+
+    /// Finalizes a tool call when `</tool_call>` arrives. Returns `true` if a complete tool call was emitted.
+    pub fn endCall(
+        self: *QwenToolDeltaStreamer,
+        alloc: std.mem.Allocator,
+        string_params: []const ToolStringParam,
+        events: *std.ArrayList(ToolDeltaEvent),
+    ) !bool {
+        if (!self.in_call) return false;
+        defer self.in_call = false;
+
+        const items = self.buf.items;
+        if (self.header_sent) {
+            switch (self.phase) {
+                .skip_param_lead_nl => {
+                    if (self.cursor < items.len and items[self.cursor] == '\r') self.cursor += 1;
+                    if (self.cursor < items.len and items[self.cursor] == '\n') self.cursor += 1;
+                    if (self.cur_is_string) {
+                        var pfx: std.ArrayList(u8) = .empty;
+                        try pfx.append(alloc, if (self.param_count == 0) '{' else ',');
+                        try appendJsonString(alloc, &pfx, self.cur_key);
+                        try pfx.appendSlice(alloc, ":\"\"");
+                        try events.append(alloc, .{ .args_piece = try pfx.toOwnedSlice(alloc) });
+                        self.param_count += 1;
+                    } else {
+                        try self.emitBufferedAnyParam(alloc, items[self.cursor..], events);
+                    }
+                },
+                .stream_str_val => {
+                    const v_end = @max(self.streamed_val_off, trimSingleTrailingCrLf(items, self.cursor, items.len));
+                    var tail_piece: std.ArrayList(u8) = .empty;
+                    if (v_end > self.streamed_val_off) {
+                        try appendJsonEscapedInner(alloc, &tail_piece, items[self.streamed_val_off..v_end]);
+                    }
+                    try tail_piece.append(alloc, '"');
+                    try events.append(alloc, .{ .args_piece = try tail_piece.toOwnedSlice(alloc) });
+                    self.param_count += 1;
+                },
+                .buffer_any_val => {
+                    const v_end = trimSingleTrailingCrLf(items, self.cursor, items.len);
+                    try self.emitBufferedAnyParam(alloc, items[self.cursor..v_end], events);
+                },
+                else => {},
+            }
+            try events.append(alloc, .{ .args_piece = if (self.param_count == 0) "{}" else "}" });
+            return true;
+        }
+
+        if (try parseQwenToolCallWithSchema(alloc, items, self.req_id, self.tc_idx, string_params)) |tc| {
+            try events.append(alloc, .{ .header = .{ .id = tc.id, .name = tc.name } });
+            try events.append(alloc, .{ .args_piece = tc.arguments_json });
+            return true;
+        }
+        return false;
+    }
+};
+
+fn extractPartialQwenToolName(raw_body: []const u8) []const u8 {
+    const trimmed = std.mem.trimStart(u8, raw_body, " \t\r\n");
+    if (std.mem.indexOf(u8, trimmed, "<function=")) |fn_pos| {
+        const name_start = fn_pos + "<function=".len;
+        if (std.mem.indexOfScalarPos(u8, trimmed, name_start, '>')) |name_end| {
+            return std.mem.trim(u8, trimmed[name_start..name_end], " \t\r\n");
+        }
+    }
+    return "";
+}
+
 pub const ToolStringParam = struct {
     tool_name: []const u8,
     param_name: []const u8,
@@ -334,9 +639,8 @@ fn utf8CompletePrefixLen(bytes: []const u8) usize {
     return n;
 }
 
-/// Append a JSON-escaped string (including surrounding quotes) to `out`.
-pub fn appendJsonString(allocator: std.mem.Allocator, out: *std.ArrayList(u8), s: []const u8) !void {
-    try out.append(allocator, '"');
+/// Append JSON-escaped inner string contents (without surrounding quotes) to `out`.
+pub fn appendJsonEscapedInner(allocator: std.mem.Allocator, out: *std.ArrayList(u8), s: []const u8) !void {
     for (s) |ch| {
         switch (ch) {
             '"' => try out.appendSlice(allocator, "\\\""),
@@ -357,6 +661,12 @@ pub fn appendJsonString(allocator: std.mem.Allocator, out: *std.ArrayList(u8), s
             },
         }
     }
+}
+
+/// Append a JSON-escaped string (including surrounding quotes) to `out`.
+pub fn appendJsonString(allocator: std.mem.Allocator, out: *std.ArrayList(u8), s: []const u8) !void {
+    try out.append(allocator, '"');
+    try appendJsonEscapedInner(allocator, out, s);
     try out.append(allocator, '"');
 }
 
@@ -875,9 +1185,11 @@ pub const Server = struct {
             const client_fd = c.accept(listen_fd, null, null);
             if (client_fd < 0) continue;
 
-            // Prevent SIGPIPE on client disconnect + disable Nagle for ultra-low SSE latency
+            // Prevent SIGPIPE on client disconnect, disable Nagle, and bound stalled client writes (300s)
             var yes: c_int = 1;
+            var snd_tv: c.timeval = .{ .sec = 300, .usec = 0 };
             _ = c.setsockopt(client_fd, c.SOL.SOCKET, c.SO.NOSIGPIPE, &yes, @sizeOf(c_int));
+            _ = c.setsockopt(client_fd, c.SOL.SOCKET, c.SO.SNDTIMEO, &snd_tv, @sizeOf(c.timeval));
             _ = c.setsockopt(client_fd, c.IPPROTO.TCP, c.TCP.NODELAY, &yes, @sizeOf(c_int));
 
             const t = std.Thread.spawn(.{}, handleClientThread, .{ self, client_fd }) catch {
@@ -1203,6 +1515,8 @@ pub const Server = struct {
             var reasoning_toks: u32 = 0;
             var content_tail: std.ArrayList(u8) = .empty;
             var chunk_buf: std.ArrayList(u8) = .empty;
+            var tool_streamer: QwenToolDeltaStreamer = .{};
+            var tool_events: std.ArrayList(ToolDeltaEvent) = .empty;
 
             while (true) {
                 var batch_toks: [16]u32 = undefined;
@@ -1212,10 +1526,17 @@ pub const Server = struct {
                 var p_toks: u32 = 0;
                 var c_toks: u32 = 0;
                 var cached_t: u32 = 0;
+                var emit_keepalive = false;
 
                 _ = c.pthread_mutex_lock(&req.mu);
-                while (read_idx == req.out_tokens.items.len and !req.engine_done) {
-                    _ = c.pthread_cond_wait(&req.cv, &req.mu);
+                if (read_idx == req.out_tokens.items.len and !req.engine_done) {
+                    var ts: c.timespec = .{ .sec = 0, .nsec = 0 };
+                    _ = c.clock_gettime(c.CLOCK.REALTIME, &ts);
+                    ts.sec += 15;
+                    const wait_rc = c.pthread_cond_timedwait(&req.cv, &req.mu, &ts);
+                    if (wait_rc == .TIMEDOUT and read_idx == req.out_tokens.items.len and !req.engine_done) {
+                        emit_keepalive = true;
+                    }
                 }
                 while (read_idx < req.out_tokens.items.len and n_batch < batch_toks.len) {
                     batch_toks[n_batch] = req.out_tokens.items[read_idx];
@@ -1229,21 +1550,54 @@ pub const Server = struct {
                 cached_t = req.cached_tokens;
                 _ = c.pthread_mutex_unlock(&req.mu);
 
+                if (emit_keepalive) {
+                    if (!sendAll(fd, ": keep-alive\n\n")) return;
+                    continue;
+                }
+
                 for (batch_toks[0..n_batch]) |tid| {
                     const was_think = splitter.in_think and !splitter.in_tool_call and
                         tid != tokenizer.SpecialTokens.think_end and tid != tokenizer.SpecialTokens.tool_call_start;
                     if (was_think and tid < self.tok.num_base_tokens) reasoning_toks += 1;
-                    if (try splitter.pushToken(alloc, self.tok, tid, req.id, tool_call_count, tool_string_params.items)) |em| {
-                        if (em.kind == .tool_call) {
-                            if (em.tool_call) |tc| {
+
+                    if (is_chat and tid == tokenizer.SpecialTokens.tool_call_start) {
+                        if (splitter.flushPending()) |flushed| {
+                            chunk_buf.clearRetainingCapacity();
+                            try formatSseDelta(alloc, &chunk_buf, is_chat, req_id_str, created, req.model_name, !sent_role, flushed.kind, flushed.slice());
+                            sent_role = true;
+                            if (!sendAll(fd, chunk_buf.items)) return;
+                        }
+                        splitter.in_tool_call = true;
+                        tool_streamer.beginCall(req.id, tool_call_count);
+                        continue;
+                    }
+
+                    if (is_chat and splitter.in_tool_call) {
+                        tool_events.clearRetainingCapacity();
+                        if (tid == tokenizer.SpecialTokens.tool_call_end) {
+                            splitter.in_tool_call = false;
+                            splitter.strip_leading_nl = true;
+                            const completed = try tool_streamer.endCall(alloc, tool_string_params.items, &tool_events);
+                            for (tool_events.items) |ev| {
                                 chunk_buf.clearRetainingCapacity();
-                                try formatSseToolCall(alloc, &chunk_buf, req_id_str, created, req.model_name, !sent_role, tool_call_count, tc);
+                                try formatSseToolDeltaEvent(alloc, &chunk_buf, req_id_str, created, req.model_name, !sent_role, tool_call_count, ev);
                                 sent_role = true;
-                                tool_call_count += 1;
                                 if (!sendAll(fd, chunk_buf.items)) return;
                             }
-                            continue;
+                            if (completed) tool_call_count += 1;
+                        } else if (tid < self.tok.num_base_tokens) {
+                            try tool_streamer.feed(alloc, self.tok.id_to_bytes[tid], tool_string_params.items, &tool_events);
+                            for (tool_events.items) |ev| {
+                                chunk_buf.clearRetainingCapacity();
+                                try formatSseToolDeltaEvent(alloc, &chunk_buf, req_id_str, created, req.model_name, !sent_role, tool_call_count, ev);
+                                sent_role = true;
+                                if (!sendAll(fd, chunk_buf.items)) return;
+                            }
                         }
+                        continue;
+                    }
+
+                    if (try splitter.pushToken(alloc, self.tok, tid, req.id, tool_call_count, tool_string_params.items)) |em| {
                         var txt = em.slice();
                         if (em.kind == .content and req.num_stops > 0) {
                             try content_tail.appendSlice(alloc, txt);
@@ -1279,14 +1633,20 @@ pub const Server = struct {
             // Final finish_reason chunk + optional usage + `[DONE]`
             _ = c.pthread_mutex_lock(&req.mu);
             const raw_fin = if (stop_hit) FinishReason.stop else req.finish_reason;
-            const fin: FinishReason = if (tool_call_count > 0 and raw_fin != .length) .tool_calls else raw_fin;
+            const incomplete_tc = tool_streamer.incompleteInfo();
+            const fin: FinishReason = if (incomplete_tc != null and raw_fin == .length)
+                .length
+            else if (tool_call_count > 0 and raw_fin != .length)
+                .tool_calls
+            else
+                raw_fin;
             const p_toks = req.prompt_tokens;
             const c_toks: u32 = @intCast(req.out_tokens.items.len);
             const cached_t = req.cached_tokens;
             _ = c.pthread_mutex_unlock(&req.mu);
 
             chunk_buf.clearRetainingCapacity();
-            try formatSseFinal(alloc, &chunk_buf, is_chat, req_id_str, created, req.model_name, fin, include_usage, p_toks, c_toks, cached_t, reasoning_toks);
+            try formatSseFinal(alloc, &chunk_buf, is_chat, req_id_str, created, req.model_name, fin, incomplete_tc, include_usage, p_toks, c_toks, cached_t, reasoning_toks);
             _ = sendAll(fd, chunk_buf.items);
             _ = sendAll(fd, "data: [DONE]\n\n");
         } else {
@@ -1344,7 +1704,20 @@ pub const Server = struct {
                     try content_out.appendSlice(alloc, em.slice());
                 }
             }
-            if (tool_calls_out.items.len > 0 and eff_fin != .length) eff_fin = .tool_calls;
+            var incomplete_ns: ?IncompleteToolCall = null;
+            if (splitter.in_tool_call) {
+                const tc_idx = tool_calls_out.items.len;
+                incomplete_ns = .{
+                    .index = tc_idx,
+                    .id = try std.fmt.allocPrint(alloc, "call_{d}_{d}", .{ req.id, tc_idx }),
+                    .name = extractPartialQwenToolName(splitter.tool_buf.items),
+                };
+            }
+            if (incomplete_ns != null and eff_fin == .length) {
+                eff_fin = .length;
+            } else if (tool_calls_out.items.len > 0 and eff_fin != .length) {
+                eff_fin = .tool_calls;
+            }
 
             var out: std.ArrayList(u8) = .empty;
             if (is_chat) {
@@ -1377,9 +1750,13 @@ pub const Server = struct {
                     }
                     try out.append(alloc, ']');
                 }
+                try out.append(alloc, '}');
+                if (incomplete_ns) |inc| {
+                    try appendIncompleteToolCallJson(alloc, &out, inc, eff_fin.asStr());
+                }
                 var b1: [448]u8 = undefined;
                 const dec_tps = if (c_toks > 1 and dec_ms > 0.001) @as(f64, @floatFromInt(c_toks - 1)) / (dec_ms / 1000.0) else 0.0;
-                try out.appendSlice(alloc, try std.fmt.bufPrint(&b1, "}},\"finish_reason\":\"{s}\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d},\"prompt_tokens_details\":{{\"cached_tokens\":{d}}},\"completion_tokens_details\":{{\"reasoning_tokens\":{d}}}}},\"timings\":{{\"ttft_ms\":{d:.2},\"decode_ms\":{d:.2},\"decode_tok_s\":{d:.1}}}}}", .{
+                try out.appendSlice(alloc, try std.fmt.bufPrint(&b1, ",\"finish_reason\":\"{s}\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d},\"prompt_tokens_details\":{{\"cached_tokens\":{d}}},\"completion_tokens_details\":{{\"reasoning_tokens\":{d}}}}},\"timings\":{{\"ttft_ms\":{d:.2},\"decode_ms\":{d:.2},\"decode_tok_s\":{d:.1}}}}}", .{
                     eff_fin.asStr(), p_toks, c_toks, p_toks + c_toks, cached_t, reasoning_toks, ttft_ms, dec_ms, dec_tps,
                 }));
             } else {
@@ -1431,7 +1808,23 @@ fn formatSseDelta(
     }
 }
 
-fn formatSseToolCall(
+fn appendIncompleteToolCallJson(
+    alloc: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    inc: IncompleteToolCall,
+    fin_str: []const u8,
+) !void {
+    var b: [64]u8 = undefined;
+    try out.appendSlice(alloc, try std.fmt.bufPrint(&b, ",\"incomplete_tool_call\":{{\"index\":{d},\"id\":", .{inc.index}));
+    try appendJsonString(alloc, out, inc.id);
+    try out.appendSlice(alloc, ",\"name\":");
+    try appendJsonString(alloc, out, inc.name);
+    try out.appendSlice(alloc, ",\"finish_reason\":");
+    try appendJsonString(alloc, out, fin_str);
+    try out.append(alloc, '}');
+}
+
+fn formatSseToolDeltaEvent(
     alloc: std.mem.Allocator,
     out: *std.ArrayList(u8),
     req_id: []const u8,
@@ -1439,7 +1832,7 @@ fn formatSseToolCall(
     model_name: []const u8,
     include_role: bool,
     tc_idx: usize,
-    tc: ParsedToolCall,
+    ev: ToolDeltaEvent,
 ) !void {
     try out.appendSlice(alloc, "data: {\"id\":");
     try appendJsonString(alloc, out, req_id);
@@ -1449,13 +1842,20 @@ fn formatSseToolCall(
     try out.appendSlice(alloc, ",\"choices\":[{\"index\":0,\"delta\":{");
     if (include_role) try out.appendSlice(alloc, "\"role\":\"assistant\",");
     var b1: [64]u8 = undefined;
-    try out.appendSlice(alloc, try std.fmt.bufPrint(&b1, "\"tool_calls\":[{{\"index\":{d},\"id\":", .{tc_idx}));
-    try appendJsonString(alloc, out, tc.id);
-    try out.appendSlice(alloc, ",\"type\":\"function\",\"function\":{\"name\":");
-    try appendJsonString(alloc, out, tc.name);
-    try out.appendSlice(alloc, ",\"arguments\":");
-    try appendJsonString(alloc, out, tc.arguments_json);
-    try out.appendSlice(alloc, "}}]},\"finish_reason\":null}]}\n\n");
+    switch (ev) {
+        .header => |h| {
+            try out.appendSlice(alloc, try std.fmt.bufPrint(&b1, "\"tool_calls\":[{{\"index\":{d},\"id\":", .{tc_idx}));
+            try appendJsonString(alloc, out, h.id);
+            try out.appendSlice(alloc, ",\"type\":\"function\",\"function\":{\"name\":");
+            try appendJsonString(alloc, out, h.name);
+            try out.appendSlice(alloc, ",\"arguments\":\"\"}}]},\"finish_reason\":null}]}\n\n");
+        },
+        .args_piece => |piece| {
+            try out.appendSlice(alloc, try std.fmt.bufPrint(&b1, "\"tool_calls\":[{{\"index\":{d},\"function\":{{\"arguments\":", .{tc_idx}));
+            try appendJsonString(alloc, out, piece);
+            try out.appendSlice(alloc, "}}]},\"finish_reason\":null}]}\n\n");
+        },
+    }
 }
 
 fn formatSseFinal(
@@ -1466,6 +1866,7 @@ fn formatSseFinal(
     created: i64,
     model_name: []const u8,
     fin: FinishReason,
+    incomplete_tc: ?IncompleteToolCall,
     include_usage: bool,
     p_toks: u32,
     c_toks: u32,
@@ -1480,7 +1881,11 @@ fn formatSseFinal(
     try appendJsonString(alloc, out, model_name);
     var b1: [256]u8 = undefined;
     if (is_chat) {
-        try out.appendSlice(alloc, try std.fmt.bufPrint(&b1, ",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{s}\"}}]", .{fin.asStr()}));
+        try out.appendSlice(alloc, try std.fmt.bufPrint(&b1, ",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{s}\"", .{fin.asStr()}));
+        if (incomplete_tc) |inc| {
+            try appendIncompleteToolCallJson(alloc, out, inc, fin.asStr());
+        }
+        try out.appendSlice(alloc, "}]");
     } else {
         try out.appendSlice(alloc, try std.fmt.bufPrint(&b1, ",\"choices\":[{{\"index\":0,\"text\":\"\",\"finish_reason\":\"{s}\"}}]", .{fin.asStr()}));
     }
@@ -1677,4 +2082,83 @@ test "StreamSplitter UTF-8 buffering and JSON escaping" {
     const tc_str = (try parseQwenToolCallWithSchema(a, raw_write_json, 8, 0, &str_params)).?;
     try std.testing.expectEqualStrings("write", tc_str.name);
     try std.testing.expectEqualStrings("{\"path\":\"src/i18n/en.json\",\"content\":\"{\\\"title\\\":\\\"Sona\\\",\\\"ok\\\":true}\"}", tc_str.arguments_json);
+}
+
+test "QwenToolDeltaStreamer incremental tool_calls streaming parity & max_tokens truncation safety" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const str_params = [_]ToolStringParam{
+        .{ .tool_name = "write", .param_name = "path" },
+        .{ .tool_name = "write", .param_name = "content" },
+    };
+
+    // 1. Feed 2 bytes at a time (splitting tags, quotes, newlines, and a 4-byte emoji 🚀 = F0 9F 9A 80)
+    const raw_call =
+        "<function=write>\n" ++
+        "<parameter=path>\nsrc/demo.zig\n</parameter>\n" ++
+        "<parameter=content>\nconst msg = \"hi \xF0\x9F\x9A\x80 line 1\\nline 2 and padding over 24 bytes\";\n</parameter>\n" ++
+        "<parameter=line_cap>\n42\n</parameter>\n" ++
+        "<parameter=opts>\n{\"atomic\":true}\n</parameter>\n" ++
+        "</function>";
+
+    const ref_tc = (try parseQwenToolCallWithSchema(a, raw_call, 42, 0, &str_params)).?;
+
+    var streamer: QwenToolDeltaStreamer = .{};
+    var events: std.ArrayList(ToolDeltaEvent) = .empty;
+    var joined_args: std.ArrayList(u8) = .empty;
+    var got_header = false;
+    var mid_pieces: usize = 0;
+
+    streamer.beginCall(42, 0);
+    var pos: usize = 0;
+    while (pos < raw_call.len) {
+        const end = @min(pos + 2, raw_call.len);
+        events.clearRetainingCapacity();
+        try streamer.feed(a, raw_call[pos..end], &str_params, &events);
+        for (events.items) |ev| {
+            switch (ev) {
+                .header => |h| {
+                    try std.testing.expect(!got_header);
+                    try std.testing.expectEqual(@as(usize, 0), joined_args.items.len);
+                    try std.testing.expectEqualStrings(ref_tc.id, h.id);
+                    try std.testing.expectEqualStrings(ref_tc.name, h.name);
+                    got_header = true;
+                },
+                .args_piece => |p| {
+                    try std.testing.expect(got_header);
+                    try std.testing.expect(std.unicode.utf8ValidateSlice(p));
+                    try joined_args.appendSlice(a, p);
+                    mid_pieces += 1;
+                },
+            }
+        }
+        pos = end;
+    }
+    try std.testing.expect(got_header);
+    try std.testing.expect(mid_pieces >= 5); // Streamed multiple live pieces before `</tool_call>`!
+
+    events.clearRetainingCapacity();
+    const ok = try streamer.endCall(a, &str_params, &events);
+    try std.testing.expect(ok);
+    for (events.items) |ev| {
+        if (ev == .args_piece) try joined_args.appendSlice(a, ev.args_piece);
+    }
+    try std.testing.expectEqualStrings(ref_tc.arguments_json, joined_args.items);
+
+    // 2. Truncated tool call (cut off by `max_tokens` before `</tool_call>`) keeps unclosed JSON and reports IncompleteToolCall
+    streamer.beginCall(99, 1);
+    events.clearRetainingCapacity();
+    var trunc_args: std.ArrayList(u8) = .empty;
+    try streamer.feed(a, "<function=write>\n<parameter=content>\npartial body exceeding holdback window 0123456789abcdef", &str_params, &events);
+    for (events.items) |ev| {
+        if (ev == .args_piece) try trunc_args.appendSlice(a, ev.args_piece);
+    }
+    const inc = streamer.incompleteInfo().?;
+    try std.testing.expectEqual(@as(usize, 1), inc.index);
+    try std.testing.expectEqualStrings("call_99_1", inc.id);
+    try std.testing.expectEqualStrings("write", inc.name);
+    // Streamed partial JSON must NOT parse as complete JSON object (`finish_reason: "length"` safety)
+    try std.testing.expectError(error.UnexpectedEndOfInput, std.json.parseFromSlice(std.json.Value, a, trunc_args.items, .{}));
 }

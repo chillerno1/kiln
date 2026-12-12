@@ -50,7 +50,7 @@ const posix_io = struct {
                 off += @intCast(rc);
                 continue;
             }
-            if (rc < 0 and std.c._errno().* == @intFromEnum(std.c.E.INTR)) continue;
+            if (rc < 0 and std.c._errno().* == @backingInt(std.c.E.INTR)) continue;
             break;
         }
     }
@@ -779,6 +779,25 @@ const CliStreamPrinter = struct {
     }
 };
 
+const RawCliPrinter = struct {
+    tok: *const Tokenizer,
+    streamer: srv_mod.RawCompletionStreamer = undefined,
+
+    fn onText(_: *anyopaque, utf8_text: []const u8) !void {
+        posix_io.writeFd(1, utf8_text);
+    }
+
+    fn onBytes(ctx_ptr: *anyopaque, bytes: []const u8) !bool {
+        const self: *RawCliPrinter = @ptrCast(@alignCast(ctx_ptr));
+        return self.streamer.feedBytes(bytes);
+    }
+
+    fn onTokenId(ctx_ptr: *anyopaque, id: u32) !bool {
+        const self: *RawCliPrinter = @ptrCast(@alignCast(ctx_ptr));
+        return self.streamer.feedToken(self.tok, id);
+    }
+};
+
 fn runCliGenerate(
     allocator: std.mem.Allocator,
     model_dir: []const u8,
@@ -789,7 +808,11 @@ fn runCliGenerate(
     kv_mode: KvCacheMode,
     max_ctx: u32,
     draft_depth: ?u32,
+    raw_override: ?bool,
 ) !void {
+    const meta = weights_mod.detectModelMeta(allocator, model_dir);
+    const use_raw = raw_override orelse meta.is_base;
+
     var tok = try loadTokenizerFromModelDir(allocator, model_dir);
     defer tok.deinit();
 
@@ -801,36 +824,58 @@ fn runCliGenerate(
     });
     defer eng.deinit();
 
-    const msgs = [_]ChatMessage{
-        .{ .role = "user", .content = prompt },
-    };
-    const formatted = try tok.formatChatPromptWithOptions(allocator, &msgs, .{
-        .reasoning_effort = effort,
-        .enable_thinking = enable_thinking,
-        .prefill_assistant_text = false,
-    });
-    defer allocator.free(formatted);
+    var res: engine_mod.GenerateResult = undefined;
+    if (use_raw) {
+        const prompt_ids = try tok.encode(allocator, prompt);
+        defer allocator.free(prompt_ids);
 
-    const prompt_ids = try tok.encode(allocator, formatted);
-    defer allocator.free(prompt_ids);
+        var raw_printer = RawCliPrinter{ .tok = &tok };
+        raw_printer.streamer = srv_mod.RawCompletionStreamer.init(allocator, &.{}, &raw_printer, RawCliPrinter.onText);
+        defer raw_printer.streamer.pending.deinit(allocator);
+        const sink = srv_mod.TokenSink{
+            .ctx = &raw_printer,
+            .on_bytes_fn = RawCliPrinter.onBytes,
+            .on_token_id_fn = RawCliPrinter.onTokenId,
+        };
 
-    var printer = CliStreamPrinter{ .tok = &tok };
-    printer.parser = srv_mod.ControlStreamParser.init(&printer, CliStreamPrinter.onDelta);
-    const sink = srv_mod.TokenSink{
-        .ctx = &printer,
-        .on_bytes_fn = CliStreamPrinter.onBytes,
-        .on_token_id_fn = CliStreamPrinter.onTokenId,
-    };
+        res = try eng.generateTokens(prompt_ids, .{
+            .max_new_tokens = max_tokens,
+            .stop_on_eos = true,
+        }, null, sink, &tok);
+        try raw_printer.streamer.finish();
+        posix_io.writeFd(1, "\n");
+    } else {
+        const msgs = [_]ChatMessage{
+            .{ .role = "user", .content = prompt },
+        };
+        const formatted = try tok.formatChatPromptWithOptions(allocator, &msgs, .{
+            .reasoning_effort = effort,
+            .enable_thinking = enable_thinking,
+            .prefill_assistant_text = false,
+        });
+        defer allocator.free(formatted);
 
-    const res = try eng.generateTokens(prompt_ids, .{
-        .max_new_tokens = max_tokens,
-        .stop_on_eos = true,
-    }, null, sink, &tok);
-    try printer.parser.finish();
-    if (printer.in_thinking and !printer.printed_answer_sep) {
-        posix_io.writeFd(2, "\x1b[0m\n");
+        const prompt_ids = try tok.encode(allocator, formatted);
+        defer allocator.free(prompt_ids);
+
+        var printer = CliStreamPrinter{ .tok = &tok };
+        printer.parser = srv_mod.ControlStreamParser.init(&printer, CliStreamPrinter.onDelta);
+        const sink = srv_mod.TokenSink{
+            .ctx = &printer,
+            .on_bytes_fn = CliStreamPrinter.onBytes,
+            .on_token_id_fn = CliStreamPrinter.onTokenId,
+        };
+
+        res = try eng.generateTokens(prompt_ids, .{
+            .max_new_tokens = max_tokens,
+            .stop_on_eos = true,
+        }, null, sink, &tok);
+        try printer.parser.finish();
+        if (printer.in_thinking and !printer.printed_answer_sep) {
+            posix_io.writeFd(2, "\x1b[0m\n");
+        }
+        posix_io.writeFd(1, "\n");
     }
-    posix_io.writeFd(1, "\n");
 
     posix_io.printErr(
         "\n[inkmax] load={d:.1} ms (mmap={}) | prompt={d} tok ({d:.1} tok/s) | gen={d} tok ({d:.1} tok/s, accept={d:.1}%)\n",
@@ -858,6 +903,7 @@ fn runServe(
     max_ctx: u32,
     kv_mode: KvCacheMode,
     draft_depth: ?u32,
+    model_id: []const u8,
 ) !void {
     var tok = try loadTokenizerFromModelDir(allocator, model_dir);
     defer tok.deinit();
@@ -880,7 +926,7 @@ fn runServe(
         .{
             .host = host,
             .port = port,
-            .model_id = "inkling-2-mini",
+            .model_id = model_id,
         },
         &bridge_ctx,
         engine_mod.ServerEngineContext.generateCallback,
@@ -890,10 +936,11 @@ fn runServe(
 
     const actual_port = try server.bindAndListen();
     posix_io.printOut(
-        "inkmax OpenAI API listening on http://{s}:{d}/v1 (gpu={s}, ctx={d}, kv={s}, load={d:.1}ms, zero-malloc=on)\n",
+        "inkmax OpenAI API listening on http://{s}:{d}/v1 (model={s}, gpu={s}, ctx={d}, kv={s}, load={d:.1}ms, zero-malloc=on)\n",
         .{
             host,
             actual_port,
+            model_id,
             eng.deviceName(),
             max_ctx,
             @tagName(kv_mode),
@@ -911,8 +958,8 @@ fn printUsage() void {
         \\  inkmax verify  [--model <dir>] [--golden-dir <dir>]
         \\  inkmax profile [--model <dir>]
         \\  inkmax bench   [--model <dir>] [--runs 7] [--tag <name>] [--ledger <path>]
-        \\  inkmax run     [--model <dir>] -p "<prompt>" [--max-tokens N] [--draft-depth auto|0..7] [--think|--no-think] [--effort <lvl>] [--kv bf16|q8|q4] [--ctx N]
-        \\  inkmax serve   [--model <dir>] [--host 127.0.0.1] [--port 8080] [--ctx 1048576] [--kv q4|q8|bf16] [--draft-depth auto|0..7]
+        \\  inkmax run     [--model <dir>] -p "<prompt>" [--max-tokens N] [--raw|--chat] [--draft-depth auto|0..7] [--think|--no-think] [--effort <lvl>] [--kv bf16|q8|q4] [--ctx N]
+        \\  inkmax serve   [--model <dir>] [--model-id <id>] [--host 127.0.0.1] [--port 8080] [--ctx 1048576] [--kv q4|q8|bf16] [--draft-depth auto|0..7]
         \\
     , .{});
 }
@@ -950,6 +997,8 @@ pub fn runWithArgs(allocator: std.mem.Allocator, args: []const [:0]const u8) !vo
     var enable_thinking = false;
     var effort: []const u8 = "none";
     var runs: usize = 7;
+    var raw_override: ?bool = null;
+    var model_id_opt: ?[]const u8 = null;
 
     var i: usize = 2;
     while (i < args.len) : (i += 1) {
@@ -1018,6 +1067,14 @@ pub fn runWithArgs(allocator: std.mem.Allocator, args: []const [:0]const u8) !vo
             i += 1;
             if (i >= args.len) return error.MissingArgValue;
             port = try std.fmt.parseInt(u16, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--raw")) {
+            raw_override = true;
+        } else if (std.mem.eql(u8, arg, "--chat")) {
+            raw_override = false;
+        } else if (std.mem.eql(u8, arg, "--model-id")) {
+            i += 1;
+            if (i >= args.len) return error.MissingArgValue;
+            model_id_opt = args[i];
         } else {
             posix_io.printErr("Unknown argument: {s}\n", .{arg});
             return error.UnknownArgument;
@@ -1036,11 +1093,13 @@ pub fn runWithArgs(allocator: std.mem.Allocator, args: []const [:0]const u8) !vo
     } else if (std.mem.eql(u8, cmd, "bench")) {
         try runBench(allocator, model_dir, runs, tag, ledger_path);
     } else if (std.mem.eql(u8, cmd, "run")) {
-        try runCliGenerate(allocator, model_dir, prompt, max_tokens, enable_thinking, effort, kv_mode, max_ctx, draft_depth);
+        try runCliGenerate(allocator, model_dir, prompt, max_tokens, enable_thinking, effort, kv_mode, max_ctx, draft_depth, raw_override);
     } else if (std.mem.eql(u8, cmd, "serve")) {
-        const serve_ctx: u32 = if (max_ctx_set) max_ctx else 1_048_576;
+        const meta = weights_mod.detectModelMeta(allocator, model_dir);
+        const serve_ctx: u32 = if (max_ctx_set) max_ctx else meta.model_max_length;
         const serve_kv: KvCacheMode = if (kv_set) kv_mode else .q4;
-        try runServe(allocator, model_dir, host, port, serve_ctx, serve_kv, draft_depth);
+        const serve_model_id = model_id_opt orelse meta.default_model_id;
+        try runServe(allocator, model_dir, host, port, serve_ctx, serve_kv, draft_depth, serve_model_id);
     } else {
         printUsage();
         return error.UnknownCommand;

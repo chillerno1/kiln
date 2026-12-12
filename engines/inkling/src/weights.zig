@@ -263,6 +263,104 @@ pub const DSparkQuantJob = struct {
     target: QuantLinearRef,
 };
 
+pub const BackboneBf16QuantJob = struct {
+    shard_idx: u16,
+    file_offset: u64,
+    dst_row_offset: u32,
+    row_count: u32,
+    in_dim: u32,
+    target: QuantLinearRef,
+};
+
+pub const Mxfp8ExpertQuantJob = struct {
+    w_shard_idx: u16,
+    w_file_offset: u64,
+    s_shard_idx: u16,
+    s_file_offset: u64,
+    total_rows: u32, // Arch.n_experts * out_dim
+    in_dim: u32,
+    target: ExpertProjRef,
+};
+
+pub const Bf16ToF32Job = struct {
+    shard_idx: u16,
+    file_offset: u64,
+    elem_count: usize,
+    dst: BufRef,
+};
+
+pub const HfControllerJob = struct {
+    slot: u8, // 0=attn, 1=k, 2=v, 3=mlp
+    down_shard_idx: u16,
+    down_file_offset: u64,
+    gain_shard_idx: u16,
+    gain_file_offset: u64,
+    forget_shard_idx: u16,
+    forget_file_offset: u64,
+    loop_down_dst: BufRef,
+    loop_gain_forget_dst: BufRef,
+};
+
+pub const Nvfp4ScaleRef = struct {
+    ref: BufRef,
+    denom: f32 = Arch.nvfp4_denom,
+};
+
+pub const ModelMeta = struct {
+    is_base: bool = false,
+    default_model_id: []const u8 = "inkling-2-mini",
+    model_max_length: u32 = 1_048_576,
+};
+
+/// Inspects `<model_dir>/config.json` and `<model_dir>/chat_template.jinja` to distinguish
+/// pretrained base checkpoints (`eos_token_id == 199999` / no chat template, `512K` context)
+/// from post-trained assistant checkpoints (`eos_token_id == 200006`, `1M` context).
+pub fn detectModelMeta(allocator: std.mem.Allocator, model_dir: []const u8) ModelMeta {
+    var meta = ModelMeta{};
+    const chat_tmpl_z = st_mod.joinPathZ(allocator, model_dir, "chat_template.jinja") catch null;
+    defer if (chat_tmpl_z) |p| allocator.free(p);
+    const has_chat_tmpl = if (chat_tmpl_z) |p| st_mod.fileExists(p) else true;
+    if (!has_chat_tmpl) {
+        meta.is_base = true;
+    }
+
+    const cfg_path_z = st_mod.joinPathZ(allocator, model_dir, "config.json") catch return finishModelMeta(meta);
+    defer allocator.free(cfg_path_z);
+    const cfg_bytes = st_mod.readEntireFileAlloc(allocator, cfg_path_z) catch return finishModelMeta(meta);
+    defer allocator.free(cfg_bytes);
+
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, cfg_bytes, .{}) catch return finishModelMeta(meta);
+    defer parsed.deinit();
+    if (parsed.value == .object) {
+        const root = parsed.value.object;
+        if (root.get("eos_token_id")) |ev| {
+            if (ev == .integer and ev.integer == 199999) {
+                meta.is_base = true;
+            }
+        }
+        if (root.get("text_config")) |tc| {
+            if (tc == .object) {
+                if (tc.object.get("model_max_length")) |ml| {
+                    if (ml == .integer and ml.integer > 0 and ml.integer <= std.math.maxInt(u32)) {
+                        meta.model_max_length = @intCast(ml.integer);
+                    }
+                }
+            }
+        } else if (root.get("model_max_length")) |ml| {
+            if (ml == .integer and ml.integer > 0 and ml.integer <= std.math.maxInt(u32)) {
+                meta.model_max_length = @intCast(ml.integer);
+            }
+        }
+    }
+    return finishModelMeta(meta);
+}
+
+fn finishModelMeta(meta: ModelMeta) ModelMeta {
+    var out = meta;
+    out.default_model_id = if (out.is_base) "inkling-2-mini-base" else "inkling-2-mini";
+    return out;
+}
+
 /// Complete deterministic 256-byte-aligned memory layout & load plan for `ModelWeights`.
 /// Can be constructed and verified purely from safetensor headers without allocating GPU memory.
 pub const WeightPlan = struct {
@@ -283,12 +381,20 @@ pub const WeightPlan = struct {
 
     copy_jobs: std.ArrayList(CopyJob) = .empty,
     dspark_quant_jobs: std.ArrayList(DSparkQuantJob) = .empty,
-    nvfp4_scale_refs: std.ArrayList(BufRef) = .empty,
+    backbone_bf16_quant_jobs: std.ArrayList(BackboneBf16QuantJob) = .empty,
+    mxfp8_expert_quant_jobs: std.ArrayList(Mxfp8ExpertQuantJob) = .empty,
+    bf16_to_f32_jobs: std.ArrayList(Bf16ToF32Job) = .empty,
+    hf_controller_jobs: std.ArrayList(HfControllerJob) = .empty,
+    nvfp4_scale_refs: std.ArrayList(Nvfp4ScaleRef) = .empty,
     affine_ones_refs: std.ArrayList(BufRef) = .empty,
 
     pub fn deinit(self: *WeightPlan, allocator: std.mem.Allocator) void {
         self.copy_jobs.deinit(allocator);
         self.dspark_quant_jobs.deinit(allocator);
+        self.backbone_bf16_quant_jobs.deinit(allocator);
+        self.mxfp8_expert_quant_jobs.deinit(allocator);
+        self.bf16_to_f32_jobs.deinit(allocator);
+        self.hf_controller_jobs.deinit(allocator);
         self.nvfp4_scale_refs.deinit(allocator);
         self.affine_ones_refs.deinit(allocator);
         self.* = undefined;
@@ -314,429 +420,436 @@ pub const WeightPlan = struct {
             hasher.updateU64(@bitCast(sh.mtime_nsec));
         }
 
-        // 1. Top-level backbone tensors
-        plan.embed_w = try allocFromSafetensor(
-            allocator,
-            &plan.copy_jobs,
-            &cursor,
-            &hasher,
-            backbone_st,
-            .backbone,
-            "model.embed.weight",
-            .U32,
-            &.{ Arch.vocab_size, Arch.hidden_size / 4 },
-        );
-        plan.embed_scales = try allocFromSafetensor(
-            allocator,
-            &plan.copy_jobs,
-            &cursor,
-            &hasher,
-            backbone_st,
-            .backbone,
-            "model.embed.scales",
-            .BF16,
-            &.{ Arch.vocab_size, Arch.hidden_size / 64 },
-        );
-        plan.embed_biases = try allocFromSafetensor(
-            allocator,
-            &plan.copy_jobs,
-            &cursor,
-            &hasher,
-            backbone_st,
-            .backbone,
-            "model.embed.biases",
-            .BF16,
-            &.{ Arch.vocab_size, Arch.hidden_size / 64 },
-        );
-        plan.embed_norm = try allocFromSafetensor(
-            allocator,
-            &plan.copy_jobs,
-            &cursor,
-            &hasher,
-            backbone_st,
-            .backbone,
-            "model.embed_norm.weight",
-            .BF16,
-            &.{Arch.hidden_size},
-        );
-        plan.final_input_query = try allocFromSafetensor(
-            allocator,
-            &plan.copy_jobs,
-            &cursor,
-            &hasher,
-            backbone_st,
-            .backbone,
-            "model.final_input.query",
-            .F32,
-            &.{ 1, Arch.hidden_size },
-        );
-        plan.final_norm = try allocFromSafetensor(
-            allocator,
-            &plan.copy_jobs,
-            &cursor,
-            &hasher,
-            backbone_st,
-            .backbone,
-            "model.norm.weight",
-            .BF16,
-            &.{Arch.hidden_size},
-        );
-        plan.lm_head = try allocQuantLinearFromSafetensor(
-            allocator,
-            &plan.copy_jobs,
-            &cursor,
-            &hasher,
-            backbone_st,
-            .backbone,
-            "lm_head",
-            Arch.vocab_size,
-            Arch.hidden_size,
-        );
+        const is_hf_format = (backbone_st.get("model.embed.weight") == null and
+            backbone_st.get("model.llm.embed.weight") != null);
 
-        // 2. All 24 decoder layers
         var name_buf: [160]u8 = undefined;
-        for (0..Arch.num_layers) |l| {
-            const is_sliding = Arch.isSliding(l);
-            const has_loop = (l >= Arch.core_start and l < Arch.core_end);
-            var lw = LayerWeights{
-                .is_sliding = is_sliding,
-                .has_loop = has_loop,
-            };
-
-            if (l == 0) {
-                const q0_name = try std.fmt.bufPrint(&name_buf, "model.layers.{d}.attn_input.query", .{l});
-                if (backbone_st.get(q0_name) != null) return error.UnexpectedTensorPresent;
-                lw.attn_input_query = .{};
-            } else {
-                const n_q: usize = if (is_sliding) 1 else 3;
-                const q_name = try std.fmt.bufPrint(&name_buf, "model.layers.{d}.attn_input.query", .{l});
-                lw.attn_input_query = try allocFromSafetensor(
-                    allocator,
-                    &plan.copy_jobs,
-                    &cursor,
-                    &hasher,
-                    backbone_st,
-                    .backbone,
-                    q_name,
-                    .F32,
-                    &.{ n_q, Arch.hidden_size },
-                );
-            }
-
-            lw.mlp_input_query = try allocFromSafetensor(
+        if (is_hf_format) {
+            try buildHfBackbonePlan(allocator, &plan, backbone_st, &cursor, &hasher);
+        } else {
+            // 1. Top-level backbone tensors
+            plan.embed_w = try allocFromSafetensor(
                 allocator,
                 &plan.copy_jobs,
                 &cursor,
                 &hasher,
                 backbone_st,
                 .backbone,
-                try std.fmt.bufPrint(&name_buf, "model.layers.{d}.mlp_input.query", .{l}),
-                .F32,
-                &.{ 1, Arch.hidden_size },
+                "model.embed.weight",
+                .U32,
+                &.{ Arch.vocab_size, Arch.hidden_size / 4 },
             );
-
-            if (is_sliding) {
-                lw.attn_norm = try allocFromSafetensor(
-                    allocator,
-                    &plan.copy_jobs,
-                    &cursor,
-                    &hasher,
-                    backbone_st,
-                    .backbone,
-                    try std.fmt.bufPrint(&name_buf, "model.layers.{d}.attn_norm.weight", .{l}),
-                    .BF16,
-                    &.{Arch.hidden_size},
-                );
-            } else {
-                lw.q_input_norm = try allocFromSafetensor(
-                    allocator,
-                    &plan.copy_jobs,
-                    &cursor,
-                    &hasher,
-                    backbone_st,
-                    .backbone,
-                    try std.fmt.bufPrint(&name_buf, "model.layers.{d}.q_input_norm.weight", .{l}),
-                    .BF16,
-                    &.{Arch.hidden_size},
-                );
-                lw.k_input_norm = try allocFromSafetensor(
-                    allocator,
-                    &plan.copy_jobs,
-                    &cursor,
-                    &hasher,
-                    backbone_st,
-                    .backbone,
-                    try std.fmt.bufPrint(&name_buf, "model.layers.{d}.k_input_norm.weight", .{l}),
-                    .BF16,
-                    &.{Arch.hidden_size},
-                );
-                lw.v_input_norm = try allocFromSafetensor(
-                    allocator,
-                    &plan.copy_jobs,
-                    &cursor,
-                    &hasher,
-                    backbone_st,
-                    .backbone,
-                    try std.fmt.bufPrint(&name_buf, "model.layers.{d}.v_input_norm.weight", .{l}),
-                    .BF16,
-                    &.{Arch.hidden_size},
-                );
-            }
-
-            lw.mlp_norm = try allocFromSafetensor(
+            plan.embed_scales = try allocFromSafetensor(
                 allocator,
                 &plan.copy_jobs,
                 &cursor,
                 &hasher,
                 backbone_st,
                 .backbone,
-                try std.fmt.bufPrint(&name_buf, "model.layers.{d}.mlp_norm.weight", .{l}),
+                "model.embed.scales",
+                .BF16,
+                &.{ Arch.vocab_size, Arch.hidden_size / 64 },
+            );
+            plan.embed_biases = try allocFromSafetensor(
+                allocator,
+                &plan.copy_jobs,
+                &cursor,
+                &hasher,
+                backbone_st,
+                .backbone,
+                "model.embed.biases",
+                .BF16,
+                &.{ Arch.vocab_size, Arch.hidden_size / 64 },
+            );
+            plan.embed_norm = try allocFromSafetensor(
+                allocator,
+                &plan.copy_jobs,
+                &cursor,
+                &hasher,
+                backbone_st,
+                .backbone,
+                "model.embed_norm.weight",
                 .BF16,
                 &.{Arch.hidden_size},
             );
-
-            if (has_loop) {
-                lw.loop_message_query = try allocFromSafetensor(
-                    allocator,
-                    &plan.copy_jobs,
-                    &cursor,
-                    &hasher,
-                    backbone_st,
-                    .backbone,
-                    try std.fmt.bufPrint(&name_buf, "model.layers.{d}.loop_message.query", .{l}),
-                    .F32,
-                    &.{ 4, Arch.hidden_size },
-                );
-                lw.loop_down = try allocFromSafetensor(
-                    allocator,
-                    &plan.copy_jobs,
-                    &cursor,
-                    &hasher,
-                    backbone_st,
-                    .backbone,
-                    try std.fmt.bufPrint(&name_buf, "model.layers.{d}.loop_down", .{l}),
-                    .F32,
-                    &.{ 4, 2, Arch.hidden_size, Arch.loop_gate_rank },
-                );
-                lw.loop_gain_forget = try allocFromSafetensor(
-                    allocator,
-                    &plan.copy_jobs,
-                    &cursor,
-                    &hasher,
-                    backbone_st,
-                    .backbone,
-                    try std.fmt.bufPrint(&name_buf, "model.layers.{d}.loop_gain_forget", .{l}),
-                    .F32,
-                    &.{ 4, Arch.loop_gate_rank, 2 * Arch.hidden_size },
-                );
-            } else {
-                const lm_name = try std.fmt.bufPrint(&name_buf, "model.layers.{d}.loop_down", .{l});
-                if (backbone_st.get(lm_name) != null) return error.UnexpectedTensorPresent;
-            }
-
-            if (is_sliding) {
-                lw.in_proj = try allocQuantLinearFromSafetensor(
-                    allocator,
-                    &plan.copy_jobs,
-                    &cursor,
-                    &hasher,
-                    backbone_st,
-                    .backbone,
-                    try std.fmt.bufPrint(&name_buf, "model.layers.{d}.attn.in_proj", .{l}),
-                    Arch.sliding_in_proj_out,
-                    Arch.hidden_size,
-                );
-                lw.k_conv = try allocFromSafetensor(
-                    allocator,
-                    &plan.copy_jobs,
-                    &cursor,
-                    &hasher,
-                    backbone_st,
-                    .backbone,
-                    try std.fmt.bufPrint(&name_buf, "model.layers.{d}.attn.k_conv", .{l}),
-                    .BF16,
-                    &.{ Arch.dkv, Arch.conv_k },
-                );
-                lw.v_conv = try allocFromSafetensor(
-                    allocator,
-                    &plan.copy_jobs,
-                    &cursor,
-                    &hasher,
-                    backbone_st,
-                    .backbone,
-                    try std.fmt.bufPrint(&name_buf, "model.layers.{d}.attn.v_conv", .{l}),
-                    .BF16,
-                    &.{ Arch.dkv, Arch.conv_k },
-                );
-            } else {
-                lw.q_proj = try allocQuantLinearFromSafetensor(
-                    allocator,
-                    &plan.copy_jobs,
-                    &cursor,
-                    &hasher,
-                    backbone_st,
-                    .backbone,
-                    try std.fmt.bufPrint(&name_buf, "model.layers.{d}.attn.q_proj", .{l}),
-                    Arch.full_q_proj_out,
-                    Arch.hidden_size,
-                );
-                lw.k_proj = try allocQuantLinearFromSafetensor(
-                    allocator,
-                    &plan.copy_jobs,
-                    &cursor,
-                    &hasher,
-                    backbone_st,
-                    .backbone,
-                    try std.fmt.bufPrint(&name_buf, "model.layers.{d}.attn.k_proj", .{l}),
-                    Arch.full_kv_proj_out,
-                    Arch.hidden_size,
-                );
-                lw.v_proj = try allocQuantLinearFromSafetensor(
-                    allocator,
-                    &plan.copy_jobs,
-                    &cursor,
-                    &hasher,
-                    backbone_st,
-                    .backbone,
-                    try std.fmt.bufPrint(&name_buf, "model.layers.{d}.attn.v_proj", .{l}),
-                    Arch.full_kv_proj_out,
-                    Arch.hidden_size,
-                );
-                lw.k_static = try allocFromSafetensor(
-                    allocator,
-                    &plan.copy_jobs,
-                    &cursor,
-                    &hasher,
-                    backbone_st,
-                    .backbone,
-                    try std.fmt.bufPrint(&name_buf, "model.layers.{d}.attn.k_static", .{l}),
-                    .BF16,
-                    &.{ Arch.conv_k, Arch.dkv },
-                );
-                lw.v_static = try allocFromSafetensor(
-                    allocator,
-                    &plan.copy_jobs,
-                    &cursor,
-                    &hasher,
-                    backbone_st,
-                    .backbone,
-                    try std.fmt.bufPrint(&name_buf, "model.layers.{d}.attn.v_static", .{l}),
-                    .BF16,
-                    &.{ Arch.conv_k, Arch.dkv },
-                );
-            }
-
-            lw.o_proj = try allocQuantLinearFromSafetensor(
+            plan.final_input_query = try allocFromSafetensor(
                 allocator,
                 &plan.copy_jobs,
                 &cursor,
                 &hasher,
                 backbone_st,
                 .backbone,
-                try std.fmt.bufPrint(&name_buf, "model.layers.{d}.attn.o_proj", .{l}),
-                Arch.hidden_size,
-                Arch.dq,
-            );
-            lw.q_scale = try allocFromSafetensor(
-                allocator,
-                &plan.copy_jobs,
-                &cursor,
-                &hasher,
-                backbone_st,
-                .backbone,
-                try std.fmt.bufPrint(&name_buf, "model.layers.{d}.attn.q_scale", .{l}),
-                .BF16,
-                &.{ Arch.n_heads, Arch.head_dim },
-            );
-            lw.r_scale = try allocFromSafetensor(
-                allocator,
-                &plan.copy_jobs,
-                &cursor,
-                &hasher,
-                backbone_st,
-                .backbone,
-                try std.fmt.bufPrint(&name_buf, "model.layers.{d}.attn.r_scale", .{l}),
-                .BF16,
-                &.{ Arch.n_heads, Arch.d_rel },
-            );
-            lw.rel_proj = try allocFromSafetensor(
-                allocator,
-                &plan.copy_jobs,
-                &cursor,
-                &hasher,
-                backbone_st,
-                .backbone,
-                try std.fmt.bufPrint(&name_buf, "model.layers.{d}.attn.rel_proj", .{l}),
-                .BF16,
-                &.{ Arch.d_rel, Arch.rel_extent },
-            );
-            lw.attn_conv = try allocFromSafetensor(
-                allocator,
-                &plan.copy_jobs,
-                &cursor,
-                &hasher,
-                backbone_st,
-                .backbone,
-                try std.fmt.bufPrint(&name_buf, "model.layers.{d}.attn_conv", .{l}),
-                .BF16,
-                &.{ Arch.hidden_size, Arch.conv_k },
-            );
-            lw.mlp_conv = try allocFromSafetensor(
-                allocator,
-                &plan.copy_jobs,
-                &cursor,
-                &hasher,
-                backbone_st,
-                .backbone,
-                try std.fmt.bufPrint(&name_buf, "model.layers.{d}.mlp_conv", .{l}),
-                .BF16,
-                &.{ Arch.hidden_size, Arch.conv_k },
-            );
-            lw.router_weight = try allocFromSafetensor(
-                allocator,
-                &plan.copy_jobs,
-                &cursor,
-                &hasher,
-                backbone_st,
-                .backbone,
-                try std.fmt.bufPrint(&name_buf, "model.layers.{d}.mlp.router_weight", .{l}),
+                "model.final_input.query",
                 .F32,
-                &.{ Arch.n_experts, Arch.hidden_size },
+                &.{ 1, Arch.hidden_size },
             );
-            lw.router_bias = try allocFromSafetensor(
+            plan.final_norm = try allocFromSafetensor(
                 allocator,
                 &plan.copy_jobs,
                 &cursor,
                 &hasher,
                 backbone_st,
                 .backbone,
-                try std.fmt.bufPrint(&name_buf, "model.layers.{d}.mlp.router_bias", .{l}),
-                .F32,
-                &.{Arch.n_experts},
+                "model.norm.weight",
+                .BF16,
+                &.{Arch.hidden_size},
             );
-
-            lw.w13 = try allocExpertProj(
+            plan.lm_head = try allocQuantLinearFromSafetensor(
                 allocator,
-                &plan,
+                &plan.copy_jobs,
                 &cursor,
                 &hasher,
                 backbone_st,
-                try std.fmt.bufPrint(&name_buf, "model.layers.{d}.mlp.experts.w13", .{l}),
-                Arch.moe_w13_out,
+                .backbone,
+                "lm_head",
+                Arch.vocab_size,
                 Arch.hidden_size,
-            );
-            lw.w2 = try allocExpertProj(
-                allocator,
-                &plan,
-                &cursor,
-                &hasher,
-                backbone_st,
-                try std.fmt.bufPrint(&name_buf, "model.layers.{d}.mlp.experts.w2", .{l}),
-                Arch.hidden_size,
-                Arch.intermediate_size,
             );
 
-            plan.layers[l] = lw;
+            // 2. All 24 decoder layers
+            for (0..Arch.num_layers) |l| {
+                const is_sliding = Arch.isSliding(l);
+                const has_loop = (l >= Arch.core_start and l < Arch.core_end);
+                var lw = LayerWeights{
+                    .is_sliding = is_sliding,
+                    .has_loop = has_loop,
+                };
+
+                if (l == 0) {
+                    const q0_name = try std.fmt.bufPrint(&name_buf, "model.layers.{d}.attn_input.query", .{l});
+                    if (backbone_st.get(q0_name) != null) return error.UnexpectedTensorPresent;
+                    lw.attn_input_query = .{};
+                } else {
+                    const n_q: usize = if (is_sliding) 1 else 3;
+                    const q_name = try std.fmt.bufPrint(&name_buf, "model.layers.{d}.attn_input.query", .{l});
+                    lw.attn_input_query = try allocFromSafetensor(
+                        allocator,
+                        &plan.copy_jobs,
+                        &cursor,
+                        &hasher,
+                        backbone_st,
+                        .backbone,
+                        q_name,
+                        .F32,
+                        &.{ n_q, Arch.hidden_size },
+                    );
+                }
+
+                lw.mlp_input_query = try allocFromSafetensor(
+                    allocator,
+                    &plan.copy_jobs,
+                    &cursor,
+                    &hasher,
+                    backbone_st,
+                    .backbone,
+                    try std.fmt.bufPrint(&name_buf, "model.layers.{d}.mlp_input.query", .{l}),
+                    .F32,
+                    &.{ 1, Arch.hidden_size },
+                );
+
+                if (is_sliding) {
+                    lw.attn_norm = try allocFromSafetensor(
+                        allocator,
+                        &plan.copy_jobs,
+                        &cursor,
+                        &hasher,
+                        backbone_st,
+                        .backbone,
+                        try std.fmt.bufPrint(&name_buf, "model.layers.{d}.attn_norm.weight", .{l}),
+                        .BF16,
+                        &.{Arch.hidden_size},
+                    );
+                } else {
+                    lw.q_input_norm = try allocFromSafetensor(
+                        allocator,
+                        &plan.copy_jobs,
+                        &cursor,
+                        &hasher,
+                        backbone_st,
+                        .backbone,
+                        try std.fmt.bufPrint(&name_buf, "model.layers.{d}.q_input_norm.weight", .{l}),
+                        .BF16,
+                        &.{Arch.hidden_size},
+                    );
+                    lw.k_input_norm = try allocFromSafetensor(
+                        allocator,
+                        &plan.copy_jobs,
+                        &cursor,
+                        &hasher,
+                        backbone_st,
+                        .backbone,
+                        try std.fmt.bufPrint(&name_buf, "model.layers.{d}.k_input_norm.weight", .{l}),
+                        .BF16,
+                        &.{Arch.hidden_size},
+                    );
+                    lw.v_input_norm = try allocFromSafetensor(
+                        allocator,
+                        &plan.copy_jobs,
+                        &cursor,
+                        &hasher,
+                        backbone_st,
+                        .backbone,
+                        try std.fmt.bufPrint(&name_buf, "model.layers.{d}.v_input_norm.weight", .{l}),
+                        .BF16,
+                        &.{Arch.hidden_size},
+                    );
+                }
+
+                lw.mlp_norm = try allocFromSafetensor(
+                    allocator,
+                    &plan.copy_jobs,
+                    &cursor,
+                    &hasher,
+                    backbone_st,
+                    .backbone,
+                    try std.fmt.bufPrint(&name_buf, "model.layers.{d}.mlp_norm.weight", .{l}),
+                    .BF16,
+                    &.{Arch.hidden_size},
+                );
+
+                if (has_loop) {
+                    lw.loop_message_query = try allocFromSafetensor(
+                        allocator,
+                        &plan.copy_jobs,
+                        &cursor,
+                        &hasher,
+                        backbone_st,
+                        .backbone,
+                        try std.fmt.bufPrint(&name_buf, "model.layers.{d}.loop_message.query", .{l}),
+                        .F32,
+                        &.{ 4, Arch.hidden_size },
+                    );
+                    lw.loop_down = try allocFromSafetensor(
+                        allocator,
+                        &plan.copy_jobs,
+                        &cursor,
+                        &hasher,
+                        backbone_st,
+                        .backbone,
+                        try std.fmt.bufPrint(&name_buf, "model.layers.{d}.loop_down", .{l}),
+                        .F32,
+                        &.{ 4, 2, Arch.hidden_size, Arch.loop_gate_rank },
+                    );
+                    lw.loop_gain_forget = try allocFromSafetensor(
+                        allocator,
+                        &plan.copy_jobs,
+                        &cursor,
+                        &hasher,
+                        backbone_st,
+                        .backbone,
+                        try std.fmt.bufPrint(&name_buf, "model.layers.{d}.loop_gain_forget", .{l}),
+                        .F32,
+                        &.{ 4, Arch.loop_gate_rank, 2 * Arch.hidden_size },
+                    );
+                } else {
+                    const lm_name = try std.fmt.bufPrint(&name_buf, "model.layers.{d}.loop_down", .{l});
+                    if (backbone_st.get(lm_name) != null) return error.UnexpectedTensorPresent;
+                }
+
+                if (is_sliding) {
+                    lw.in_proj = try allocQuantLinearFromSafetensor(
+                        allocator,
+                        &plan.copy_jobs,
+                        &cursor,
+                        &hasher,
+                        backbone_st,
+                        .backbone,
+                        try std.fmt.bufPrint(&name_buf, "model.layers.{d}.attn.in_proj", .{l}),
+                        Arch.sliding_in_proj_out,
+                        Arch.hidden_size,
+                    );
+                    lw.k_conv = try allocFromSafetensor(
+                        allocator,
+                        &plan.copy_jobs,
+                        &cursor,
+                        &hasher,
+                        backbone_st,
+                        .backbone,
+                        try std.fmt.bufPrint(&name_buf, "model.layers.{d}.attn.k_conv", .{l}),
+                        .BF16,
+                        &.{ Arch.dkv, Arch.conv_k },
+                    );
+                    lw.v_conv = try allocFromSafetensor(
+                        allocator,
+                        &plan.copy_jobs,
+                        &cursor,
+                        &hasher,
+                        backbone_st,
+                        .backbone,
+                        try std.fmt.bufPrint(&name_buf, "model.layers.{d}.attn.v_conv", .{l}),
+                        .BF16,
+                        &.{ Arch.dkv, Arch.conv_k },
+                    );
+                } else {
+                    lw.q_proj = try allocQuantLinearFromSafetensor(
+                        allocator,
+                        &plan.copy_jobs,
+                        &cursor,
+                        &hasher,
+                        backbone_st,
+                        .backbone,
+                        try std.fmt.bufPrint(&name_buf, "model.layers.{d}.attn.q_proj", .{l}),
+                        Arch.full_q_proj_out,
+                        Arch.hidden_size,
+                    );
+                    lw.k_proj = try allocQuantLinearFromSafetensor(
+                        allocator,
+                        &plan.copy_jobs,
+                        &cursor,
+                        &hasher,
+                        backbone_st,
+                        .backbone,
+                        try std.fmt.bufPrint(&name_buf, "model.layers.{d}.attn.k_proj", .{l}),
+                        Arch.full_kv_proj_out,
+                        Arch.hidden_size,
+                    );
+                    lw.v_proj = try allocQuantLinearFromSafetensor(
+                        allocator,
+                        &plan.copy_jobs,
+                        &cursor,
+                        &hasher,
+                        backbone_st,
+                        .backbone,
+                        try std.fmt.bufPrint(&name_buf, "model.layers.{d}.attn.v_proj", .{l}),
+                        Arch.full_kv_proj_out,
+                        Arch.hidden_size,
+                    );
+                    lw.k_static = try allocFromSafetensor(
+                        allocator,
+                        &plan.copy_jobs,
+                        &cursor,
+                        &hasher,
+                        backbone_st,
+                        .backbone,
+                        try std.fmt.bufPrint(&name_buf, "model.layers.{d}.attn.k_static", .{l}),
+                        .BF16,
+                        &.{ Arch.conv_k, Arch.dkv },
+                    );
+                    lw.v_static = try allocFromSafetensor(
+                        allocator,
+                        &plan.copy_jobs,
+                        &cursor,
+                        &hasher,
+                        backbone_st,
+                        .backbone,
+                        try std.fmt.bufPrint(&name_buf, "model.layers.{d}.attn.v_static", .{l}),
+                        .BF16,
+                        &.{ Arch.conv_k, Arch.dkv },
+                    );
+                }
+
+                lw.o_proj = try allocQuantLinearFromSafetensor(
+                    allocator,
+                    &plan.copy_jobs,
+                    &cursor,
+                    &hasher,
+                    backbone_st,
+                    .backbone,
+                    try std.fmt.bufPrint(&name_buf, "model.layers.{d}.attn.o_proj", .{l}),
+                    Arch.hidden_size,
+                    Arch.dq,
+                );
+                lw.q_scale = try allocFromSafetensor(
+                    allocator,
+                    &plan.copy_jobs,
+                    &cursor,
+                    &hasher,
+                    backbone_st,
+                    .backbone,
+                    try std.fmt.bufPrint(&name_buf, "model.layers.{d}.attn.q_scale", .{l}),
+                    .BF16,
+                    &.{ Arch.n_heads, Arch.head_dim },
+                );
+                lw.r_scale = try allocFromSafetensor(
+                    allocator,
+                    &plan.copy_jobs,
+                    &cursor,
+                    &hasher,
+                    backbone_st,
+                    .backbone,
+                    try std.fmt.bufPrint(&name_buf, "model.layers.{d}.attn.r_scale", .{l}),
+                    .BF16,
+                    &.{ Arch.n_heads, Arch.d_rel },
+                );
+                lw.rel_proj = try allocFromSafetensor(
+                    allocator,
+                    &plan.copy_jobs,
+                    &cursor,
+                    &hasher,
+                    backbone_st,
+                    .backbone,
+                    try std.fmt.bufPrint(&name_buf, "model.layers.{d}.attn.rel_proj", .{l}),
+                    .BF16,
+                    &.{ Arch.d_rel, Arch.rel_extent },
+                );
+                lw.attn_conv = try allocFromSafetensor(
+                    allocator,
+                    &plan.copy_jobs,
+                    &cursor,
+                    &hasher,
+                    backbone_st,
+                    .backbone,
+                    try std.fmt.bufPrint(&name_buf, "model.layers.{d}.attn_conv", .{l}),
+                    .BF16,
+                    &.{ Arch.hidden_size, Arch.conv_k },
+                );
+                lw.mlp_conv = try allocFromSafetensor(
+                    allocator,
+                    &plan.copy_jobs,
+                    &cursor,
+                    &hasher,
+                    backbone_st,
+                    .backbone,
+                    try std.fmt.bufPrint(&name_buf, "model.layers.{d}.mlp_conv", .{l}),
+                    .BF16,
+                    &.{ Arch.hidden_size, Arch.conv_k },
+                );
+                lw.router_weight = try allocFromSafetensor(
+                    allocator,
+                    &plan.copy_jobs,
+                    &cursor,
+                    &hasher,
+                    backbone_st,
+                    .backbone,
+                    try std.fmt.bufPrint(&name_buf, "model.layers.{d}.mlp.router_weight", .{l}),
+                    .F32,
+                    &.{ Arch.n_experts, Arch.hidden_size },
+                );
+                lw.router_bias = try allocFromSafetensor(
+                    allocator,
+                    &plan.copy_jobs,
+                    &cursor,
+                    &hasher,
+                    backbone_st,
+                    .backbone,
+                    try std.fmt.bufPrint(&name_buf, "model.layers.{d}.mlp.router_bias", .{l}),
+                    .F32,
+                    &.{Arch.n_experts},
+                );
+
+                lw.w13 = try allocExpertProj(
+                    allocator,
+                    &plan,
+                    &cursor,
+                    &hasher,
+                    backbone_st,
+                    try std.fmt.bufPrint(&name_buf, "model.layers.{d}.mlp.experts.w13", .{l}),
+                    Arch.moe_w13_out,
+                    Arch.hidden_size,
+                );
+                lw.w2 = try allocExpertProj(
+                    allocator,
+                    &plan,
+                    &cursor,
+                    &hasher,
+                    backbone_st,
+                    try std.fmt.bufPrint(&name_buf, "model.layers.{d}.mlp.experts.w2", .{l}),
+                    Arch.hidden_size,
+                    Arch.intermediate_size,
+                );
+
+                plan.layers[l] = lw;
+            }
         }
 
         plan.backbone_bytes = cursor;
@@ -1288,11 +1401,23 @@ pub fn populateBufferFromPlan(
 
     try runPreadWorkers(allocator, buf, chunks.items, backbone_st, mtp_st, num_threads);
 
+    // 1b. Native upstream HuggingFace `modelopt` conversions (BF16 -> Q8, MXFP8 -> Q4, BF16 -> F32 loop/router)
+    if (plan.backbone_bf16_quant_jobs.items.len > 0) {
+        try runBackboneBf16QuantWorkers(allocator, buf, backbone_st, plan.backbone_bf16_quant_jobs.items, num_threads);
+    }
+    if (plan.mxfp8_expert_quant_jobs.items.len > 0) {
+        try runMxfp8ExpertQuantWorkers(allocator, buf, backbone_st, plan.mxfp8_expert_quant_jobs.items, num_threads);
+    }
+    if (plan.bf16_to_f32_jobs.items.len > 0 or plan.hf_controller_jobs.items.len > 0) {
+        try runHfCastAndControllerJobs(allocator, buf, backbone_st, plan.bf16_to_f32_jobs.items, plan.hf_controller_jobs.items);
+    }
+
     // 2. Post-process MoE `global_scale` buffers:
-    //    - nvfp4_gs16 (layers 0..19): divide in-place by `Arch.nvfp4_denom` (2688.0)
+    //    - nvfp4_gs16 (layers 0..19): divide in-place by `denom` (default `Arch.nvfp4_denom` = 2688.0)
     //    - affine_q4_gs64 (layers 20..23): fill `F32 [128]` with `1.0`
-    const inv_denom: f32 = 1.0 / Arch.nvfp4_denom;
-    for (plan.nvfp4_scale_refs.items) |ref| {
+    for (plan.nvfp4_scale_refs.items) |item| {
+        const inv_denom: f32 = 1.0 / item.denom;
+        const ref = item.ref;
         const raw: []align(4) u8 = @alignCast(buf[ref.offset .. ref.offset + ref.len]);
         const f32s = std.mem.bytesAsSlice(f32, raw);
         for (f32s) |*v| {
@@ -2167,7 +2292,7 @@ fn allocExpertProj(
             .F32,
             &.{Arch.n_experts},
         );
-        try plan.nvfp4_scale_refs.append(allocator, g_ref);
+        try plan.nvfp4_scale_refs.append(allocator, .{ .ref = g_ref });
 
         return .{
             .mode = .nvfp4_gs16,
@@ -2412,6 +2537,1087 @@ fn monotonicNs() u64 {
 }
 
 // ============================================================================
+// Native Upstream HuggingFace (`model.llm.*`, NVFP4 + MXFP8 + BF16) Loader
+// ============================================================================
+
+pub inline fn decodeFp8E4m3(b: u8) f32 {
+    const sign: f32 = if ((b & 0x80) != 0) -1.0 else 1.0;
+    const exp: u8 = (b >> 3) & 0x0F;
+    const mant: u8 = b & 0x07;
+    if (exp == 15 and mant == 7) return 0.0; // E4M3FN NaN
+    if (exp == 0) {
+        return sign * (@as(f32, @floatFromInt(mant)) * 0.125) * (1.0 / 64.0);
+    }
+    const base = 1.0 + @as(f32, @floatFromInt(mant)) * 0.125;
+    return sign * std.math.ldexp(base, @as(i32, exp) - 7);
+}
+
+pub inline fn decodeUe8m0(b: u8) f32 {
+    if (b == 0xFF) return 0.0; // OCP UE8M0 NaN
+    return std.math.ldexp(@as(f32, 1.0), @as(i32, b) - 127);
+}
+
+fn scheduleHfBf16SubQuant(
+    allocator: std.mem.Allocator,
+    plan: *WeightPlan,
+    hasher: *Fnv1a64,
+    st: *const SafetensorSet,
+    name: []const u8,
+    dst_row_offset: usize,
+    row_count: usize,
+    in_dim: usize,
+    target: QuantLinearRef,
+) !void {
+    const info = try st.require(name, .BF16, &.{ row_count, in_dim });
+    hasher.updateBytes(name);
+    hasher.updateU64(info.file_offset);
+    hasher.updateU64(info.byte_len);
+    hasher.updateU64(dst_row_offset);
+    try plan.backbone_bf16_quant_jobs.append(allocator, .{
+        .shard_idx = info.shard_idx,
+        .file_offset = info.file_offset,
+        .dst_row_offset = @intCast(dst_row_offset),
+        .row_count = @intCast(row_count),
+        .in_dim = @intCast(in_dim),
+        .target = target,
+    });
+}
+
+fn allocHfBf16ToF32(
+    allocator: std.mem.Allocator,
+    plan: *WeightPlan,
+    cursor: *usize,
+    hasher: *Fnv1a64,
+    st: *const SafetensorSet,
+    name: []const u8,
+    expected_shape: []const usize,
+) !BufRef {
+    const info = try st.require(name, .BF16, expected_shape);
+    const elem_count = info.numel();
+    const ref = allocAligned(cursor, elem_count * @sizeOf(f32));
+    hasher.updateBytes(name);
+    hasher.updateU64(info.file_offset);
+    hasher.updateU64(info.byte_len);
+    try plan.bf16_to_f32_jobs.append(allocator, .{
+        .shard_idx = info.shard_idx,
+        .file_offset = info.file_offset,
+        .elem_count = elem_count,
+        .dst = ref,
+    });
+    return ref;
+}
+
+fn allocHfExpertProj(
+    allocator: std.mem.Allocator,
+    plan: *WeightPlan,
+    cursor: *usize,
+    hasher: *Fnv1a64,
+    st: *const SafetensorSet,
+    prefix: []const u8,
+    out_dim: usize,
+    in_dim: usize,
+) !ExpertProjRef {
+    var buf_w: [192]u8 = undefined;
+    var buf_s: [192]u8 = undefined;
+    var buf_a: [192]u8 = undefined;
+    var buf_d: [192]u8 = undefined;
+
+    const w_name = try std.fmt.bufPrint(&buf_w, "{s}_weight", .{prefix});
+    const s_name = try std.fmt.bufPrint(&buf_s, "{s}_weight_scale", .{prefix});
+    const w_info = st.get(w_name) orelse return error.TensorNotFound;
+
+    if (w_info.dtype == .U8) {
+        // NVFP4 (gs=16): `U8 [128, out_dim, in_dim/2]` + `F8_E4M3 [128, out_dim, in_dim/16]` + `F32 [128]` amax / denom
+        const a_name = try std.fmt.bufPrint(&buf_a, "{s}_weight_amax", .{prefix});
+        const d_name = try std.fmt.bufPrint(&buf_d, "{s}_weight_outer_scale_denominator", .{prefix});
+
+        const w_ref = try allocFromSafetensor(
+            allocator,
+            &plan.copy_jobs,
+            cursor,
+            hasher,
+            st,
+            .backbone,
+            w_name,
+            .U8,
+            &.{ Arch.n_experts, out_dim, in_dim / 2 },
+        );
+        const s_ref = try allocFromSafetensor(
+            allocator,
+            &plan.copy_jobs,
+            cursor,
+            hasher,
+            st,
+            .backbone,
+            s_name,
+            .F8_E4M3,
+            &.{ Arch.n_experts, out_dim, in_dim / 16 },
+        );
+        const g_ref = try allocFromSafetensor(
+            allocator,
+            &plan.copy_jobs,
+            cursor,
+            hasher,
+            st,
+            .backbone,
+            a_name,
+            .F32,
+            &.{Arch.n_experts},
+        );
+
+        var denom: f32 = Arch.nvfp4_denom;
+        if (st.get(d_name)) |d_info| {
+            try d_info.check(.F32, &.{1});
+            var d_raw: [4]u8 = undefined;
+            try st.readTensor(d_info, &d_raw);
+            const d_val: f32 = @bitCast(std.mem.readInt(u32, &d_raw, .little));
+            if (d_val > 0.0 and std.math.isFinite(d_val)) {
+                denom = d_val;
+            }
+            hasher.updateU64(@as(u32, @bitCast(denom)));
+        }
+        try plan.nvfp4_scale_refs.append(allocator, .{ .ref = g_ref, .denom = denom });
+
+        return .{
+            .mode = .nvfp4_gs16,
+            .out_dim = @intCast(out_dim),
+            .in_dim = @intCast(in_dim),
+            .weight = w_ref,
+            .scales = s_ref,
+            .biases = .{},
+            .global_scale = g_ref,
+        };
+    } else if (w_info.dtype == .F8_E4M3) {
+        // MXFP8 (gs=32): `F8_E4M3 [128, out_dim, in_dim]` + `U8 (UE8M0) [128, out_dim, in_dim/32]`
+        // Materialized on cold cache creation into `affine_q4_gs64` matching `oQ4e` Metal 4.0 kernels.
+        try w_info.check(.F8_E4M3, &.{ Arch.n_experts, out_dim, in_dim });
+        const s_info = try st.require(s_name, .U8, &.{ Arch.n_experts, out_dim, in_dim / 32 });
+
+        hasher.updateBytes(w_name);
+        hasher.updateU64(w_info.file_offset);
+        hasher.updateU64(w_info.byte_len);
+        hasher.updateBytes(s_name);
+        hasher.updateU64(s_info.file_offset);
+        hasher.updateU64(s_info.byte_len);
+
+        const total_rows = Arch.n_experts * out_dim;
+        const w_ref = allocAligned(cursor, total_rows * (in_dim / 8) * @sizeOf(u32));
+        const s_ref = allocAligned(cursor, total_rows * (in_dim / 64) * @sizeOf(u16));
+        const b_ref = allocAligned(cursor, total_rows * (in_dim / 64) * @sizeOf(u16));
+        const g_ref = allocAligned(cursor, Arch.n_experts * @sizeOf(f32));
+        try plan.affine_ones_refs.append(allocator, g_ref);
+
+        const target = ExpertProjRef{
+            .mode = .affine_q4_gs64,
+            .out_dim = @intCast(out_dim),
+            .in_dim = @intCast(in_dim),
+            .weight = w_ref,
+            .scales = s_ref,
+            .biases = b_ref,
+            .global_scale = g_ref,
+        };
+        try plan.mxfp8_expert_quant_jobs.append(allocator, .{
+            .w_shard_idx = w_info.shard_idx,
+            .w_file_offset = w_info.file_offset,
+            .s_shard_idx = s_info.shard_idx,
+            .s_file_offset = s_info.file_offset,
+            .total_rows = @intCast(total_rows),
+            .in_dim = @intCast(in_dim),
+            .target = target,
+        });
+        return target;
+    } else {
+        return error.InvalidExpertFormat;
+    }
+}
+
+fn buildHfBackbonePlan(
+    allocator: std.mem.Allocator,
+    plan: *WeightPlan,
+    backbone_st: *const SafetensorSet,
+    cursor: *usize,
+    hasher: *Fnv1a64,
+) !void {
+    hasher.updateU64(0x48465F4D4F444F50); // "HF_MODOP"
+
+    // 1. Top-level backbone tensors (`model.llm.*`)
+    const emb_q8 = allocSyntheticAffineQ8(cursor, Arch.vocab_size, Arch.hidden_size);
+    plan.embed_w = emb_q8.weight;
+    plan.embed_scales = emb_q8.scales;
+    plan.embed_biases = emb_q8.biases;
+    try scheduleHfBf16SubQuant(
+        allocator,
+        plan,
+        hasher,
+        backbone_st,
+        "model.llm.embed.weight",
+        0,
+        Arch.vocab_size,
+        Arch.hidden_size,
+        emb_q8,
+    );
+
+    plan.embed_norm = try allocFromSafetensor(
+        allocator,
+        &plan.copy_jobs,
+        cursor,
+        hasher,
+        backbone_st,
+        .backbone,
+        "model.llm.embed_norm.weight",
+        .BF16,
+        &.{Arch.hidden_size},
+    );
+    plan.final_input_query = try allocFromSafetensor(
+        allocator,
+        &plan.copy_jobs,
+        cursor,
+        hasher,
+        backbone_st,
+        .backbone,
+        "model.llm.attn_res.output_query",
+        .F32,
+        &.{Arch.hidden_size},
+    );
+    plan.final_norm = try allocFromSafetensor(
+        allocator,
+        &plan.copy_jobs,
+        cursor,
+        hasher,
+        backbone_st,
+        .backbone,
+        "model.llm.norm.weight",
+        .BF16,
+        &.{Arch.hidden_size},
+    );
+
+    // Support `lm_head.{weight,scales,biases}` Q8 LoRA overlays when present in `model.safetensors.index.json`.
+    if (backbone_st.get("lm_head.weight") != null) {
+        plan.lm_head = try allocQuantLinearFromSafetensor(
+            allocator,
+            &plan.copy_jobs,
+            cursor,
+            hasher,
+            backbone_st,
+            .backbone,
+            "lm_head",
+            Arch.vocab_size,
+            Arch.hidden_size,
+        );
+    } else {
+        plan.lm_head = allocSyntheticAffineQ8(cursor, Arch.vocab_size, Arch.hidden_size);
+        try scheduleHfBf16SubQuant(
+            allocator,
+            plan,
+            hasher,
+            backbone_st,
+            "model.llm.unembed.weight",
+            0,
+            Arch.vocab_size,
+            Arch.hidden_size,
+            plan.lm_head,
+        );
+    }
+
+    const core_layers = Arch.core_end - Arch.core_start; // 12
+    const mcq_info = try backbone_st.require(
+        "model.llm.middle_cycle_cross_pass_queries",
+        .F32,
+        &.{ 2 * core_layers, Arch.hidden_size },
+    );
+    const mckv_info = try backbone_st.require(
+        "model.llm.middle_cycle_cross_pass_kv_queries",
+        .F32,
+        &.{ 2 * core_layers, Arch.hidden_size },
+    );
+    if (backbone_st.get("model.llm.attn_res.attn_queries.23") != null) {
+        return error.UnexpectedTensorPresent;
+    }
+
+    // 2. All 24 decoder layers
+    var name_buf: [192]u8 = undefined;
+    var name_buf2: [192]u8 = undefined;
+    var name_buf3: [192]u8 = undefined;
+
+    for (0..Arch.num_layers) |l| {
+        const is_sliding = Arch.isSliding(l);
+        const has_loop = (l >= Arch.core_start and l < Arch.core_end);
+        var lw = LayerWeights{
+            .is_sliding = is_sliding,
+            .has_loop = has_loop,
+        };
+
+        if (l == 0) {
+            lw.attn_input_query = .{};
+        } else {
+            const q_name = try std.fmt.bufPrint(&name_buf, "model.llm.attn_res.attn_queries.{d}", .{l - 1});
+            lw.attn_input_query = if (is_sliding)
+                try allocFromSafetensor(
+                    allocator,
+                    &plan.copy_jobs,
+                    cursor,
+                    hasher,
+                    backbone_st,
+                    .backbone,
+                    q_name,
+                    .F32,
+                    &.{Arch.hidden_size},
+                )
+            else
+                try allocFromSafetensor(
+                    allocator,
+                    &plan.copy_jobs,
+                    cursor,
+                    hasher,
+                    backbone_st,
+                    .backbone,
+                    q_name,
+                    .F32,
+                    &.{ 3, Arch.hidden_size },
+                );
+        }
+
+        lw.mlp_input_query = try allocFromSafetensor(
+            allocator,
+            &plan.copy_jobs,
+            cursor,
+            hasher,
+            backbone_st,
+            .backbone,
+            try std.fmt.bufPrint(&name_buf, "model.llm.attn_res.mlp_queries.{d}", .{l}),
+            .F32,
+            &.{Arch.hidden_size},
+        );
+
+        if (is_sliding) {
+            lw.attn_norm = try allocFromSafetensor(
+                allocator,
+                &plan.copy_jobs,
+                cursor,
+                hasher,
+                backbone_st,
+                .backbone,
+                try std.fmt.bufPrint(&name_buf, "model.llm.layers.{d}.attn_norm.weight", .{l}),
+                .BF16,
+                &.{Arch.hidden_size},
+            );
+        } else {
+            lw.q_input_norm = try allocFromSafetensor(
+                allocator,
+                &plan.copy_jobs,
+                cursor,
+                hasher,
+                backbone_st,
+                .backbone,
+                try std.fmt.bufPrint(&name_buf, "model.llm.layers.{d}.q_input_norm.weight", .{l}),
+                .BF16,
+                &.{Arch.hidden_size},
+            );
+            lw.k_input_norm = try allocFromSafetensor(
+                allocator,
+                &plan.copy_jobs,
+                cursor,
+                hasher,
+                backbone_st,
+                .backbone,
+                try std.fmt.bufPrint(&name_buf, "model.llm.layers.{d}.k_input_norm.weight", .{l}),
+                .BF16,
+                &.{Arch.hidden_size},
+            );
+            lw.v_input_norm = try allocFromSafetensor(
+                allocator,
+                &plan.copy_jobs,
+                cursor,
+                hasher,
+                backbone_st,
+                .backbone,
+                try std.fmt.bufPrint(&name_buf, "model.llm.layers.{d}.v_input_norm.weight", .{l}),
+                .BF16,
+                &.{Arch.hidden_size},
+            );
+        }
+
+        lw.mlp_norm = try allocFromSafetensor(
+            allocator,
+            &plan.copy_jobs,
+            cursor,
+            hasher,
+            backbone_st,
+            .backbone,
+            try std.fmt.bufPrint(&name_buf, "model.llm.layers.{d}.mlp_norm.weight", .{l}),
+            .BF16,
+            &.{Arch.hidden_size},
+        );
+
+        if (has_loop) {
+            const c_idx = l - Arch.core_start;
+            const row_bytes = Arch.hidden_size * @sizeOf(f32);
+            lw.loop_message_query = allocAligned(cursor, 4 * row_bytes);
+            hasher.updateU64(mcq_info.file_offset);
+            hasher.updateU64(mckv_info.file_offset);
+            hasher.updateU64(c_idx);
+
+            // Slot ordering verified against `Inkling-2-Mini-oQ4e`: [0]=attn(mcq[2c]), [1]=k(mckv[2c]), [2]=v(mckv[2c+1]), [3]=mlp(mcq[2c+1])
+            const msg_sources = [4]struct { info: *const TensorInfo, row: usize }{
+                .{ .info = mcq_info, .row = 2 * c_idx + 0 },
+                .{ .info = mckv_info, .row = 2 * c_idx + 0 },
+                .{ .info = mckv_info, .row = 2 * c_idx + 1 },
+                .{ .info = mcq_info, .row = 2 * c_idx + 1 },
+            };
+            for (msg_sources, 0..) |ms, slot| {
+                try plan.copy_jobs.append(allocator, .{
+                    .source = .backbone,
+                    .shard_idx = ms.info.shard_idx,
+                    .file_offset = ms.info.file_offset + @as(u64, ms.row * row_bytes),
+                    .dst_offset = lw.loop_message_query.offset + slot * row_bytes,
+                    .byte_len = row_bytes,
+                });
+            }
+
+            lw.loop_down = allocAligned(cursor, 4 * 2 * Arch.hidden_size * Arch.loop_gate_rank * @sizeOf(f32));
+            lw.loop_gain_forget = allocAligned(cursor, 4 * Arch.loop_gate_rank * 2 * Arch.hidden_size * @sizeOf(f32));
+
+            const ctrl_names = [4][]const u8{ "attn", "k", "v", "mlp" };
+            for (ctrl_names, 0..) |cname, slot| {
+                const dw_name = try std.fmt.bufPrint(&name_buf, "model.llm.layers.{d}.controllers.{s}.down_weight", .{ l, cname });
+                const gw_name = try std.fmt.bufPrint(&name_buf2, "model.llm.layers.{d}.controllers.{s}.gain_weight", .{ l, cname });
+                const fw_name = try std.fmt.bufPrint(&name_buf3, "model.llm.layers.{d}.controllers.{s}.forget_weight", .{ l, cname });
+
+                const dw_info = try backbone_st.require(dw_name, .BF16, &.{ Arch.loop_gate_rank, 2 * Arch.hidden_size });
+                const gw_info = try backbone_st.require(gw_name, .BF16, &.{ Arch.hidden_size, Arch.loop_gate_rank });
+                const fw_info = try backbone_st.require(fw_name, .BF16, &.{ Arch.hidden_size, Arch.loop_gate_rank });
+
+                hasher.updateBytes(dw_name);
+                hasher.updateU64(dw_info.file_offset);
+                hasher.updateU64(gw_info.file_offset);
+                hasher.updateU64(fw_info.file_offset);
+
+                try plan.hf_controller_jobs.append(allocator, .{
+                    .slot = @intCast(slot),
+                    .down_shard_idx = dw_info.shard_idx,
+                    .down_file_offset = dw_info.file_offset,
+                    .gain_shard_idx = gw_info.shard_idx,
+                    .gain_file_offset = gw_info.file_offset,
+                    .forget_shard_idx = fw_info.shard_idx,
+                    .forget_file_offset = fw_info.file_offset,
+                    .loop_down_dst = lw.loop_down,
+                    .loop_gain_forget_dst = lw.loop_gain_forget,
+                });
+            }
+        } else {
+            const ctrl_probe = try std.fmt.bufPrint(&name_buf, "model.llm.layers.{d}.controllers.attn.down_weight", .{l});
+            if (backbone_st.get(ctrl_probe) != null) return error.UnexpectedTensorPresent;
+        }
+
+        if (is_sliding) {
+            lw.in_proj = allocSyntheticAffineQ8(cursor, Arch.sliding_in_proj_out, Arch.hidden_size);
+            const in_parts = [_]struct { suffix: []const u8, off: usize, rows: usize }{
+                .{ .suffix = "wq_du.weight", .off = 0, .rows = Arch.dq },
+                .{ .suffix = "wk_dv.weight", .off = 3072, .rows = Arch.dkv },
+                .{ .suffix = "wv_dv.weight", .off = 4096, .rows = Arch.dkv },
+                .{ .suffix = "wr_du.weight", .off = 5120, .rows = Arch.dr },
+                .{ .suffix = "gate_attn.weight", .off = 5504, .rows = Arch.dq },
+                .{ .suffix = "attn_sink_proj.weight", .off = 8576, .rows = Arch.n_heads },
+            };
+            for (in_parts) |part| {
+                try scheduleHfBf16SubQuant(
+                    allocator,
+                    plan,
+                    hasher,
+                    backbone_st,
+                    try std.fmt.bufPrint(&name_buf, "model.llm.layers.{d}.attn.{s}", .{ l, part.suffix }),
+                    part.off,
+                    part.rows,
+                    Arch.hidden_size,
+                    lw.in_proj,
+                );
+            }
+            lw.k_conv = try allocFromSafetensor(
+                allocator,
+                &plan.copy_jobs,
+                cursor,
+                hasher,
+                backbone_st,
+                .backbone,
+                try std.fmt.bufPrint(&name_buf, "model.llm.layers.{d}.attn.k_sconv.weight", .{l}),
+                .BF16,
+                &.{ Arch.dkv, 1, Arch.conv_k },
+            );
+            lw.v_conv = try allocFromSafetensor(
+                allocator,
+                &plan.copy_jobs,
+                cursor,
+                hasher,
+                backbone_st,
+                .backbone,
+                try std.fmt.bufPrint(&name_buf, "model.llm.layers.{d}.attn.v_sconv.weight", .{l}),
+                .BF16,
+                &.{ Arch.dkv, 1, Arch.conv_k },
+            );
+        } else {
+            lw.q_proj = allocSyntheticAffineQ8(cursor, Arch.full_q_proj_out, Arch.hidden_size);
+            const q_parts = [_]struct { suffix: []const u8, off: usize, rows: usize }{
+                .{ .suffix = "wq_du.weight", .off = 0, .rows = Arch.dq },
+                .{ .suffix = "wr_du.weight", .off = 3072, .rows = Arch.dr },
+                .{ .suffix = "gate_attn.weight", .off = 3456, .rows = Arch.dq },
+                .{ .suffix = "attn_sink_proj.weight", .off = 6528, .rows = Arch.n_heads },
+            };
+            for (q_parts) |part| {
+                try scheduleHfBf16SubQuant(
+                    allocator,
+                    plan,
+                    hasher,
+                    backbone_st,
+                    try std.fmt.bufPrint(&name_buf, "model.llm.layers.{d}.attn.{s}", .{ l, part.suffix }),
+                    part.off,
+                    part.rows,
+                    Arch.hidden_size,
+                    lw.q_proj,
+                );
+            }
+
+            lw.k_proj = allocSyntheticAffineQ8(cursor, Arch.full_kv_proj_out, Arch.hidden_size);
+            try scheduleHfBf16SubQuant(
+                allocator,
+                plan,
+                hasher,
+                backbone_st,
+                try std.fmt.bufPrint(&name_buf, "model.llm.layers.{d}.attn.wk_dv.weight", .{l}),
+                0,
+                Arch.dkv,
+                Arch.hidden_size,
+                lw.k_proj,
+            );
+            try scheduleHfBf16SubQuant(
+                allocator,
+                plan,
+                hasher,
+                backbone_st,
+                try std.fmt.bufPrint(&name_buf, "model.llm.layers.{d}.attn.k_sconv.weight_proj", .{l}),
+                Arch.dkv,
+                Arch.n_kv_heads * Arch.conv_k,
+                Arch.hidden_size,
+                lw.k_proj,
+            );
+
+            lw.v_proj = allocSyntheticAffineQ8(cursor, Arch.full_kv_proj_out, Arch.hidden_size);
+            try scheduleHfBf16SubQuant(
+                allocator,
+                plan,
+                hasher,
+                backbone_st,
+                try std.fmt.bufPrint(&name_buf, "model.llm.layers.{d}.attn.wv_dv.weight", .{l}),
+                0,
+                Arch.dkv,
+                Arch.hidden_size,
+                lw.v_proj,
+            );
+            try scheduleHfBf16SubQuant(
+                allocator,
+                plan,
+                hasher,
+                backbone_st,
+                try std.fmt.bufPrint(&name_buf, "model.llm.layers.{d}.attn.v_sconv.weight_proj", .{l}),
+                Arch.dkv,
+                Arch.n_kv_heads * Arch.conv_k,
+                Arch.hidden_size,
+                lw.v_proj,
+            );
+
+            lw.k_static = try allocFromSafetensor(
+                allocator,
+                &plan.copy_jobs,
+                cursor,
+                hasher,
+                backbone_st,
+                .backbone,
+                try std.fmt.bufPrint(&name_buf, "model.llm.layers.{d}.attn.k_sconv.static_w", .{l}),
+                .BF16,
+                &.{ Arch.conv_k, Arch.dkv },
+            );
+            lw.v_static = try allocFromSafetensor(
+                allocator,
+                &plan.copy_jobs,
+                cursor,
+                hasher,
+                backbone_st,
+                .backbone,
+                try std.fmt.bufPrint(&name_buf, "model.llm.layers.{d}.attn.v_sconv.static_w", .{l}),
+                .BF16,
+                &.{ Arch.conv_k, Arch.dkv },
+            );
+        }
+
+        lw.o_proj = allocSyntheticAffineQ8(cursor, Arch.hidden_size, Arch.dq);
+        try scheduleHfBf16SubQuant(
+            allocator,
+            plan,
+            hasher,
+            backbone_st,
+            try std.fmt.bufPrint(&name_buf, "model.llm.layers.{d}.attn.wo_ud.weight", .{l}),
+            0,
+            Arch.hidden_size,
+            Arch.dq,
+            lw.o_proj,
+        );
+
+        lw.q_scale = try allocFromSafetensor(
+            allocator,
+            &plan.copy_jobs,
+            cursor,
+            hasher,
+            backbone_st,
+            .backbone,
+            try std.fmt.bufPrint(&name_buf, "model.llm.layers.{d}.attn.q_l2_clip.scale", .{l}),
+            .BF16,
+            &.{ Arch.n_heads, Arch.head_dim },
+        );
+        lw.r_scale = try allocFromSafetensor(
+            allocator,
+            &plan.copy_jobs,
+            cursor,
+            hasher,
+            backbone_st,
+            .backbone,
+            try std.fmt.bufPrint(&name_buf, "model.llm.layers.{d}.attn.rel_l2_clip.scale", .{l}),
+            .BF16,
+            &.{ Arch.n_heads, Arch.d_rel },
+        );
+        lw.rel_proj = try allocFromSafetensor(
+            allocator,
+            &plan.copy_jobs,
+            cursor,
+            hasher,
+            backbone_st,
+            .backbone,
+            try std.fmt.bufPrint(&name_buf, "model.llm.layers.{d}.attn.rel_logits_proj.proj", .{l}),
+            .BF16,
+            &.{ Arch.d_rel, Arch.rel_extent },
+        );
+        lw.attn_conv = try allocFromSafetensor(
+            allocator,
+            &plan.copy_jobs,
+            cursor,
+            hasher,
+            backbone_st,
+            .backbone,
+            try std.fmt.bufPrint(&name_buf, "model.llm.layers.{d}.attn_sconv.weight", .{l}),
+            .BF16,
+            &.{ Arch.hidden_size, 1, Arch.conv_k },
+        );
+        lw.mlp_conv = try allocFromSafetensor(
+            allocator,
+            &plan.copy_jobs,
+            cursor,
+            hasher,
+            backbone_st,
+            .backbone,
+            try std.fmt.bufPrint(&name_buf, "model.llm.layers.{d}.mlp_sconv.weight", .{l}),
+            .BF16,
+            &.{ Arch.hidden_size, 1, Arch.conv_k },
+        );
+        lw.router_weight = try allocHfBf16ToF32(
+            allocator,
+            plan,
+            cursor,
+            hasher,
+            backbone_st,
+            try std.fmt.bufPrint(&name_buf, "model.llm.layers.{d}.mlp.gate.weight", .{l}),
+            &.{ Arch.n_experts, Arch.hidden_size },
+        );
+        lw.router_bias = try allocFromSafetensor(
+            allocator,
+            &plan.copy_jobs,
+            cursor,
+            hasher,
+            backbone_st,
+            .backbone,
+            try std.fmt.bufPrint(&name_buf, "model.llm.layers.{d}.mlp.gate.bias", .{l}),
+            .F32,
+            &.{Arch.n_experts},
+        );
+
+        lw.w13 = try allocHfExpertProj(
+            allocator,
+            plan,
+            cursor,
+            hasher,
+            backbone_st,
+            try std.fmt.bufPrint(&name_buf, "model.llm.layers.{d}.mlp.experts.w13", .{l}),
+            Arch.moe_w13_out,
+            Arch.hidden_size,
+        );
+        lw.w2 = try allocHfExpertProj(
+            allocator,
+            plan,
+            cursor,
+            hasher,
+            backbone_st,
+            try std.fmt.bufPrint(&name_buf, "model.llm.layers.{d}.mlp.experts.w2", .{l}),
+            Arch.hidden_size,
+            Arch.intermediate_size,
+        );
+
+        plan.layers[l] = lw;
+    }
+}
+
+const BackboneBf16QuantCtx = struct {
+    buf: []u8,
+    backbone_st: *const SafetensorSet,
+    jobs: []const BackboneBf16QuantJob,
+    slices: []const QuantRowSlice,
+    max_in_dim: usize,
+    allocator: std.mem.Allocator,
+    next_idx: std.atomic.Value(usize),
+    failed: std.atomic.Value(bool),
+
+    const batch_rows: usize = 128;
+
+    fn worker(self: *BackboneBf16QuantCtx) void {
+        const scratch_u16 = self.allocator.alloc(u16, batch_rows * self.max_in_dim) catch {
+            self.failed.store(true, .release);
+            return;
+        };
+        defer self.allocator.free(scratch_u16);
+
+        while (true) {
+            if (self.failed.load(.monotonic)) return;
+            const s_idx = self.next_idx.fetchAdd(1, .monotonic);
+            if (s_idx >= self.slices.len) return;
+
+            const sl = self.slices[s_idx];
+            const job = self.jobs[sl.job_idx];
+            const fd = self.backbone_st.shards[job.shard_idx].fd;
+            const in_dim: usize = job.in_dim;
+            const groups_per_row = in_dim / 64;
+            const u32_per_row = in_dim / 4;
+
+            var done_rows: usize = 0;
+            const total_rows: usize = sl.row_count;
+            while (done_rows < total_rows) {
+                const n_rows = @min(total_rows - done_rows, batch_rows);
+                const src_row = @as(usize, sl.row_start) + done_rows;
+                const file_off = job.file_offset + @as(u64, src_row * in_dim * @sizeOf(u16));
+                const raw_bytes = std.mem.sliceAsBytes(scratch_u16[0 .. n_rows * in_dim]);
+                st_mod.preadExact(fd, raw_bytes, file_off) catch {
+                    self.failed.store(true, .release);
+                    return;
+                };
+
+                for (0..n_rows) |r| {
+                    const dst_row = @as(usize, job.dst_row_offset) + src_row + r;
+                    const src_bf16 = scratch_u16[r * in_dim .. (r + 1) * in_dim];
+
+                    const w_byte_off = job.target.weight.offset + dst_row * u32_per_row * @sizeOf(u32);
+                    const s_byte_off = job.target.scales.offset + dst_row * groups_per_row * @sizeOf(u16);
+                    const b_byte_off = job.target.biases.offset + dst_row * groups_per_row * @sizeOf(u16);
+
+                    const w_dst = std.mem.bytesAsSlice(u32, @as([]align(4) u8, @alignCast(self.buf[w_byte_off .. w_byte_off + u32_per_row * 4])));
+                    const s_dst = std.mem.bytesAsSlice(u16, @as([]align(2) u8, @alignCast(self.buf[s_byte_off .. s_byte_off + groups_per_row * 2])));
+                    const b_dst = std.mem.bytesAsSlice(u16, @as([]align(2) u8, @alignCast(self.buf[b_byte_off .. b_byte_off + groups_per_row * 2])));
+
+                    quantizeBf16RowToAffineQ8Gs64(src_bf16, w_dst, s_dst, b_dst);
+                }
+                done_rows += n_rows;
+            }
+        }
+    }
+};
+
+fn runBackboneBf16QuantWorkers(
+    allocator: std.mem.Allocator,
+    buf: []u8,
+    backbone_st: *const SafetensorSet,
+    jobs: []const BackboneBf16QuantJob,
+    num_threads: usize,
+) !void {
+    if (jobs.len == 0) return;
+
+    var slices: std.ArrayList(QuantRowSlice) = .empty;
+    defer slices.deinit(allocator);
+
+    var max_in_dim: usize = 64;
+    const rows_per_slice: u32 = 512;
+    for (jobs, 0..) |job, j_idx| {
+        max_in_dim = @max(max_in_dim, @as(usize, job.in_dim));
+        var r: u32 = 0;
+        while (r < job.row_count) {
+            const cnt = @min(job.row_count - r, rows_per_slice);
+            try slices.append(allocator, .{
+                .job_idx = @intCast(j_idx),
+                .row_start = r,
+                .row_count = cnt,
+            });
+            r += cnt;
+        }
+    }
+
+    const worker_count = @max(@as(usize, 1), @min(num_threads, slices.items.len));
+    var ctx = BackboneBf16QuantCtx{
+        .buf = buf,
+        .backbone_st = backbone_st,
+        .jobs = jobs,
+        .slices = slices.items,
+        .max_in_dim = max_in_dim,
+        .allocator = allocator,
+        .next_idx = std.atomic.Value(usize).init(0),
+        .failed = std.atomic.Value(bool).init(false),
+    };
+
+    if (worker_count <= 1) {
+        ctx.worker();
+    } else {
+        const threads = try allocator.alloc(std.Thread, worker_count - 1);
+        defer allocator.free(threads);
+        var spawned: usize = 0;
+        errdefer for (threads[0..spawned]) |t| t.join();
+        for (0..worker_count - 1) |i| {
+            threads[i] = try std.Thread.spawn(.{}, BackboneBf16QuantCtx.worker, .{&ctx});
+            spawned += 1;
+        }
+        ctx.worker();
+        for (threads[0..spawned]) |t| t.join();
+    }
+
+    if (ctx.failed.load(.acquire)) return error.ReadFailed;
+}
+
+const Mxfp8ExpertQuantCtx = struct {
+    buf: []u8,
+    backbone_st: *const SafetensorSet,
+    jobs: []const Mxfp8ExpertQuantJob,
+    slices: []const QuantRowSlice,
+    max_in_dim: usize,
+    e4m3_lut: [256]f32,
+    ue8m0_lut: [256]f32,
+    allocator: std.mem.Allocator,
+    next_idx: std.atomic.Value(usize),
+    failed: std.atomic.Value(bool),
+
+    const batch_rows: usize = 128;
+
+    fn worker(self: *Mxfp8ExpertQuantCtx) void {
+        const scratch_w = self.allocator.alloc(u8, batch_rows * self.max_in_dim) catch {
+            self.failed.store(true, .release);
+            return;
+        };
+        defer self.allocator.free(scratch_w);
+
+        const max_scale_cols = self.max_in_dim / 32;
+        const scratch_s = self.allocator.alloc(u8, batch_rows * max_scale_cols) catch {
+            self.failed.store(true, .release);
+            return;
+        };
+        defer self.allocator.free(scratch_s);
+
+        const row_f32 = self.allocator.alloc(f32, self.max_in_dim) catch {
+            self.failed.store(true, .release);
+            return;
+        };
+        defer self.allocator.free(row_f32);
+
+        while (true) {
+            if (self.failed.load(.monotonic)) return;
+            const s_idx = self.next_idx.fetchAdd(1, .monotonic);
+            if (s_idx >= self.slices.len) return;
+
+            const sl = self.slices[s_idx];
+            const job = self.jobs[sl.job_idx];
+            const w_fd = self.backbone_st.shards[job.w_shard_idx].fd;
+            const s_fd = self.backbone_st.shards[job.s_shard_idx].fd;
+            const in_dim: usize = job.in_dim;
+            const scale_cols = in_dim / 32;
+            const q4_groups = in_dim / 64;
+            const q4_u32_per_row = in_dim / 8;
+
+            var done_rows: usize = 0;
+            const total_rows: usize = sl.row_count;
+            while (done_rows < total_rows) {
+                const n_rows = @min(total_rows - done_rows, batch_rows);
+                const cur_row = @as(usize, sl.row_start) + done_rows;
+                const w_file_off = job.w_file_offset + @as(u64, cur_row * in_dim);
+                const s_file_off = job.s_file_offset + @as(u64, cur_row * scale_cols);
+
+                st_mod.preadExact(w_fd, scratch_w[0 .. n_rows * in_dim], w_file_off) catch {
+                    self.failed.store(true, .release);
+                    return;
+                };
+                st_mod.preadExact(s_fd, scratch_s[0 .. n_rows * scale_cols], s_file_off) catch {
+                    self.failed.store(true, .release);
+                    return;
+                };
+
+                for (0..n_rows) |r| {
+                    const dst_row = cur_row + r;
+                    const w_row = scratch_w[r * in_dim .. (r + 1) * in_dim];
+                    const s_row = scratch_s[r * scale_cols .. (r + 1) * scale_cols];
+                    const f_dst = row_f32[0..in_dim];
+
+                    for (0..scale_cols) |blk| {
+                        const sc = self.ue8m0_lut[s_row[blk]];
+                        const base = blk * 32;
+                        for (0..32) |j| {
+                            f_dst[base + j] = self.e4m3_lut[w_row[base + j]] * sc;
+                        }
+                    }
+
+                    const w_byte_off = job.target.weight.offset + dst_row * q4_u32_per_row * @sizeOf(u32);
+                    const s_byte_off = job.target.scales.offset + dst_row * q4_groups * @sizeOf(u16);
+                    const b_byte_off = job.target.biases.offset + dst_row * q4_groups * @sizeOf(u16);
+
+                    const w_dst = std.mem.bytesAsSlice(u32, @as([]align(4) u8, @alignCast(self.buf[w_byte_off .. w_byte_off + q4_u32_per_row * 4])));
+                    const s_dst = std.mem.bytesAsSlice(u16, @as([]align(2) u8, @alignCast(self.buf[s_byte_off .. s_byte_off + q4_groups * 2])));
+                    const b_dst = std.mem.bytesAsSlice(u16, @as([]align(2) u8, @alignCast(self.buf[b_byte_off .. b_byte_off + q4_groups * 2])));
+
+                    quantizeF32RowToAffineQ4Gs64(f_dst, w_dst, s_dst, b_dst);
+                }
+                done_rows += n_rows;
+            }
+        }
+    }
+};
+
+fn runMxfp8ExpertQuantWorkers(
+    allocator: std.mem.Allocator,
+    buf: []u8,
+    backbone_st: *const SafetensorSet,
+    jobs: []const Mxfp8ExpertQuantJob,
+    num_threads: usize,
+) !void {
+    if (jobs.len == 0) return;
+
+    var slices: std.ArrayList(QuantRowSlice) = .empty;
+    defer slices.deinit(allocator);
+
+    var max_in_dim: usize = 64;
+    const rows_per_slice: u32 = 1024;
+    for (jobs, 0..) |job, j_idx| {
+        max_in_dim = @max(max_in_dim, @as(usize, job.in_dim));
+        var r: u32 = 0;
+        while (r < job.total_rows) {
+            const cnt = @min(job.total_rows - r, rows_per_slice);
+            try slices.append(allocator, .{
+                .job_idx = @intCast(j_idx),
+                .row_start = r,
+                .row_count = cnt,
+            });
+            r += cnt;
+        }
+    }
+
+    var e4m3_lut: [256]f32 = undefined;
+    var ue8m0_lut: [256]f32 = undefined;
+    for (0..256) |i| {
+        e4m3_lut[i] = decodeFp8E4m3(@intCast(i));
+        ue8m0_lut[i] = decodeUe8m0(@intCast(i));
+    }
+
+    const worker_count = @max(@as(usize, 1), @min(num_threads, slices.items.len));
+    var ctx = Mxfp8ExpertQuantCtx{
+        .buf = buf,
+        .backbone_st = backbone_st,
+        .jobs = jobs,
+        .slices = slices.items,
+        .max_in_dim = max_in_dim,
+        .e4m3_lut = e4m3_lut,
+        .ue8m0_lut = ue8m0_lut,
+        .allocator = allocator,
+        .next_idx = std.atomic.Value(usize).init(0),
+        .failed = std.atomic.Value(bool).init(false),
+    };
+
+    if (worker_count <= 1) {
+        ctx.worker();
+    } else {
+        const threads = try allocator.alloc(std.Thread, worker_count - 1);
+        defer allocator.free(threads);
+        var spawned: usize = 0;
+        errdefer for (threads[0..spawned]) |t| t.join();
+        for (0..worker_count - 1) |i| {
+            threads[i] = try std.Thread.spawn(.{}, Mxfp8ExpertQuantCtx.worker, .{&ctx});
+            spawned += 1;
+        }
+        ctx.worker();
+        for (threads[0..spawned]) |t| t.join();
+    }
+
+    if (ctx.failed.load(.acquire)) return error.ReadFailed;
+}
+
+fn runHfCastAndControllerJobs(
+    allocator: std.mem.Allocator,
+    buf: []u8,
+    backbone_st: *const SafetensorSet,
+    cast_jobs: []const Bf16ToF32Job,
+    ctrl_jobs: []const HfControllerJob,
+) !void {
+    for (cast_jobs) |job| {
+        const src_u16 = try allocator.alloc(u16, job.elem_count);
+        defer allocator.free(src_u16);
+        try st_mod.preadExact(
+            backbone_st.shards[job.shard_idx].fd,
+            std.mem.sliceAsBytes(src_u16),
+            job.file_offset,
+        );
+        const dst_f32 = std.mem.bytesAsSlice(
+            f32,
+            @as([]align(4) u8, @alignCast(buf[job.dst.offset .. job.dst.offset + job.dst.len])),
+        );
+        for (src_u16, 0..) |raw_u16, idx| {
+            dst_f32[idx] = bf16ToF32(std.mem.littleToNative(u16, raw_u16));
+        }
+    }
+
+    if (ctrl_jobs.len > 0) {
+        const H = Arch.hidden_size; // 2304
+        const R = Arch.loop_gate_rank; // 64
+        const dw_u16 = try allocator.alloc(u16, R * 2 * H);
+        defer allocator.free(dw_u16);
+        const gw_u16 = try allocator.alloc(u16, H * R);
+        defer allocator.free(gw_u16);
+        const fw_u16 = try allocator.alloc(u16, H * R);
+        defer allocator.free(fw_u16);
+
+        for (ctrl_jobs) |job| {
+            try st_mod.preadExact(backbone_st.shards[job.down_shard_idx].fd, std.mem.sliceAsBytes(dw_u16), job.down_file_offset);
+            try st_mod.preadExact(backbone_st.shards[job.gain_shard_idx].fd, std.mem.sliceAsBytes(gw_u16), job.gain_file_offset);
+            try st_mod.preadExact(backbone_st.shards[job.forget_shard_idx].fd, std.mem.sliceAsBytes(fw_u16), job.forget_file_offset);
+
+            const ld_f32 = std.mem.bytesAsSlice(
+                f32,
+                @as([]align(4) u8, @alignCast(buf[job.loop_down_dst.offset .. job.loop_down_dst.offset + job.loop_down_dst.len])),
+            );
+            const lgf_f32 = std.mem.bytesAsSlice(
+                f32,
+                @as([]align(4) u8, @alignCast(buf[job.loop_gain_forget_dst.offset .. job.loop_gain_forget_dst.offset + job.loop_gain_forget_dst.len])),
+            );
+
+            const s: usize = job.slot;
+            // `down_weight`: BF16 `[64, 2, 2304]` -> transposed F32 `loop_down[s]` `[2, 2304, 64]`
+            const ld_slot_base = s * 2 * H * R;
+            for (0..R) |r| {
+                for (0..2) |p| {
+                    for (0..H) |h| {
+                        const val = bf16ToF32(std.mem.littleToNative(u16, dw_u16[r * (2 * H) + p * H + h]));
+                        ld_f32[ld_slot_base + (p * H + h) * R + r] = val;
+                    }
+                }
+            }
+
+            // `gain_weight` & `forget_weight`: BF16 `[2304, 64]` -> transposed & concatenated F32 `loop_gain_forget[s]` `[64, 4608]`
+            const lgf_slot_base = s * R * (2 * H);
+            for (0..R) |r| {
+                for (0..H) |h| {
+                    lgf_f32[lgf_slot_base + r * (2 * H) + h] = bf16ToF32(std.mem.littleToNative(u16, gw_u16[h * R + r]));
+                    lgf_f32[lgf_slot_base + r * (2 * H) + H + h] = bf16ToF32(std.mem.littleToNative(u16, fw_u16[h * R + r]));
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
 // Unit Tests (Real Checkpoint Header + Multi-Threaded DSpark Quant/Fold Tests)
 // ============================================================================
 
@@ -2421,6 +3627,19 @@ fn verifyBufRefAligned(ref: BufRef, limit: usize) !void {
     try std.testing.expect(ref.len > 0);
     try std.testing.expectEqual(@as(usize, 0), ref.offset % tensor_align);
     try std.testing.expect(ref.offset + ref.len <= limit);
+}
+
+test "MXFP8 E4M3 + UE8M0 decoding & Q4 conversion precision" {
+    try std.testing.expectEqual(@as(f32, 0.0), decodeFp8E4m3(0x00));
+    try std.testing.expectEqual(@as(f32, 0.0), decodeFp8E4m3(0x7F)); // NaN -> 0.0
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), decodeFp8E4m3(0x38), 1e-6); // exp=7, mant=0 -> 1.0
+    try std.testing.expectApproxEqAbs(@as(f32, -1.5), decodeFp8E4m3(0xBC), 1e-6); // sign=-1, exp=7, mant=4 -> -1.5
+    try std.testing.expectApproxEqAbs(@as(f32, 448.0), decodeFp8E4m3(0x7E), 1e-4); // max normal E4M3FN = 448.0
+
+    try std.testing.expectEqual(@as(f32, 0.0), decodeUe8m0(0xFF));
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), decodeUe8m0(127), 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.25), decodeUe8m0(125), 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 4.0), decodeUe8m0(129), 1e-6);
 }
 
 test "WeightPlan validates all 24 Inkling-2 layers + DSpark shapes and 256B alignment" {
@@ -2434,23 +3653,40 @@ test "WeightPlan validates all 24 Inkling-2 layers + DSpark shapes and 256B alig
     var backbone_st = try SafetensorSet.openModelDir(allocator, test_model_dir, true);
     defer backbone_st.deinit();
 
-    // Exact checkpoint accounting: 1098 total - 422 vision = 676 text tensors, saving 636,512,256 bytes!
-    try std.testing.expectEqual(@as(usize, 676), backbone_st.count());
-    try std.testing.expectEqual(@as(usize, 422), backbone_st.skipped_vision_count);
-    try std.testing.expectEqual(@as(u64, 636_512_256), backbone_st.skipped_vision_bytes);
+    const is_hf_format = (backbone_st.get("model.embed.weight") == null and
+        backbone_st.get("model.llm.embed.weight") != null);
+    if (is_hf_format) {
+        // Upstream HF checkpoint: 1244 total - 422 vision = 822 text tensors
+        try std.testing.expectEqual(@as(usize, 822), backbone_st.count());
+        try std.testing.expectEqual(@as(usize, 422), backbone_st.skipped_vision_count);
+    } else {
+        // oQ4e checkpoint: 1098 total - 422 vision = 676 text tensors, saving 636,512,256 bytes!
+        try std.testing.expectEqual(@as(usize, 676), backbone_st.count());
+        try std.testing.expectEqual(@as(usize, 422), backbone_st.skipped_vision_count);
+        try std.testing.expectEqual(@as(u64, 636_512_256), backbone_st.skipped_vision_bytes);
+    }
 
     var mtp_buf: [4096]u8 = undefined;
     const mtp_path = try std.fmt.bufPrint(&mtp_buf, "{s}/mtp.safetensors", .{test_model_dir});
-    var mtp_st = try SafetensorSet.openFile(allocator, mtp_path, true);
-    defer mtp_st.deinit();
-    try std.testing.expectEqual(@as(usize, 54), mtp_st.count());
+    var mtp_st_opt: ?SafetensorSet = if (st_mod.fileExists(mtp_path))
+        try SafetensorSet.openFile(allocator, mtp_path, true)
+    else
+        null;
+    defer if (mtp_st_opt) |*ms| ms.deinit();
+    if (mtp_st_opt) |*ms| {
+        try std.testing.expectEqual(@as(usize, 54), ms.count());
+    }
 
-    var plan = try WeightPlan.build(allocator, &backbone_st, &mtp_st);
+    var plan = try WeightPlan.build(allocator, &backbone_st, if (mtp_st_opt) |*ms| ms else null);
     defer plan.deinit(allocator);
 
     try std.testing.expectEqual(@as(usize, 0), plan.total_bytes % page_align);
     try std.testing.expect(plan.backbone_bytes > 15_000_000_000);
-    try std.testing.expect(plan.dspark_bytes > 450_000_000 and plan.dspark_bytes < 800_000_000);
+    if (mtp_st_opt != null) {
+        try std.testing.expect(plan.dspark_bytes > 450_000_000 and plan.dspark_bytes < 800_000_000);
+    } else {
+        try std.testing.expectEqual(@as(usize, 0), plan.dspark_bytes);
+    }
 
     try verifyBufRefAligned(plan.embed_w, plan.total_bytes);
     try verifyBufRefAligned(plan.embed_scales, plan.total_bytes);
@@ -2522,27 +3758,28 @@ test "WeightPlan validates all 24 Inkling-2 layers + DSpark shapes and 256B alig
         try verifyBufRefAligned(lw.w2.global_scale, plan.total_bytes);
     }
 
-    const dw = plan.dspark.?;
-    for (0..Arch.dspark_layers) |dl_idx| {
-        const dl = dw.layers[dl_idx];
-        const sum_a = dl.alpha[0] + dl.alpha[1] + dl.alpha[2] + dl.alpha[3];
-        try std.testing.expectApproxEqAbs(@as(f32, 1.0), sum_a, 1e-5);
-        try std.testing.expectEqual(QuantMode.affine_q8_gs64, dl.q_proj.mode);
-        try std.testing.expectEqual(QuantMode.affine_q8_gs64, dl.gate_proj.mode);
-        try std.testing.expectEqual(QuantMode.affine_q8_gs64, dl.down_proj.mode);
-        try verifyBufRefAligned(dl.q_proj.weight, plan.total_bytes);
-        try verifyBufRefAligned(dl.down_proj.weight, plan.total_bytes);
-    }
-    const markov_sum = dw.markov_alpha[0] + dw.markov_alpha[1] + dw.markov_alpha[2] + dw.markov_alpha[3];
-    try std.testing.expectApproxEqAbs(@as(f32, 1.0), markov_sum, 1e-5);
+    if (plan.dspark) |dw| {
+        for (0..Arch.dspark_layers) |dl_idx| {
+            const dl = dw.layers[dl_idx];
+            const sum_a = dl.alpha[0] + dl.alpha[1] + dl.alpha[2] + dl.alpha[3];
+            try std.testing.expectApproxEqAbs(@as(f32, 1.0), sum_a, 1e-5);
+            try std.testing.expectEqual(QuantMode.affine_q8_gs64, dl.q_proj.mode);
+            try std.testing.expectEqual(QuantMode.affine_q8_gs64, dl.gate_proj.mode);
+            try std.testing.expectEqual(QuantMode.affine_q8_gs64, dl.down_proj.mode);
+            try verifyBufRefAligned(dl.q_proj.weight, plan.total_bytes);
+            try verifyBufRefAligned(dl.down_proj.weight, plan.total_bytes);
+        }
+        const markov_sum = dw.markov_alpha[0] + dw.markov_alpha[1] + dw.markov_alpha[2] + dw.markov_alpha[3];
+        try std.testing.expectApproxEqAbs(@as(f32, 1.0), markov_sum, 1e-5);
 
-    try std.testing.expectEqual(@as(u32, 201024), dw.draft_lm_head.out_dim);
-    try std.testing.expectEqual(@as(u32, 2304), dw.draft_lm_head.in_dim);
-    try std.testing.expectEqual(@as(usize, 201024 * 288 * 4), dw.draft_lm_head.weight.len);
-    try std.testing.expectEqual(@as(u32, 201024), dw.fold_weight.out_dim);
-    try std.testing.expectEqual(@as(u32, 256), dw.fold_weight.in_dim);
-    try std.testing.expectEqual(@as(usize, 201024 * 32 * 4), dw.fold_weight.weight.len);
-    try std.testing.expectEqual(@as(usize, 201024 * 4), dw.fold_bias.len);
+        try std.testing.expectEqual(@as(u32, 201024), dw.draft_lm_head.out_dim);
+        try std.testing.expectEqual(@as(u32, 2304), dw.draft_lm_head.in_dim);
+        try std.testing.expectEqual(@as(usize, 201024 * 288 * 4), dw.draft_lm_head.weight.len);
+        try std.testing.expectEqual(@as(u32, 201024), dw.fold_weight.out_dim);
+        try std.testing.expectEqual(@as(u32, 256), dw.fold_weight.in_dim);
+        try std.testing.expectEqual(@as(usize, 201024 * 32 * 4), dw.fold_weight.weight.len);
+        try std.testing.expectEqual(@as(usize, 201024 * 4), dw.fold_bias.len);
+    }
 
     // Cache header roundtrip validation check
     var hdr_page: [page_align]u8 = undefined;

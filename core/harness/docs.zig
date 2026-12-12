@@ -126,6 +126,7 @@ const flags_serve = [_][]const u8{
     "--qwen4-presence-penalty",
     "--qwen4-effort",
     "--inkling-model",
+    "--inkling-model-id",
     "--inkling-ctx",
     "--inkling-kv",
     "--audio-models-dir",
@@ -240,6 +241,9 @@ const flags_inkling_shared = [_][]const u8{
     "--effort",
     "--host",
     "--port",
+    "--raw",
+    "--chat",
+    "--model-id",
 };
 
 const flags_audio_info = [_][]const u8{

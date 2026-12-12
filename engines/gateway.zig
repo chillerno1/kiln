@@ -13,6 +13,7 @@ const ink_server = @import("inkling/src/server.zig");
 const ink_tok = @import("inkling/src/tokenizer.zig");
 const ink_specs = @import("inkling/src/specs.zig");
 const ink_st = @import("inkling/src/safetensors.zig");
+const ink_weights = @import("inkling/src/weights.zig");
 const audio_registry = @import("audio/src/registry.zig");
 const audio_jobs = @import("audio/src/job_runner.zig");
 const audio_server = @import("audio/src/server.zig");
@@ -49,7 +50,9 @@ pub const UnifiedServeConfig = struct {
 
     // Inkling 2 Mini options
     inkling_model_dir: ?[]const u8 = null,
+    inkling_model_id: ?[]const u8 = null,
     inkling_ctx: u32 = 1_048_576,
+    inkling_ctx_explicit: bool = false,
     inkling_kv: ink_specs.KvCacheMode = .q4,
     inkling_draft_depth: ?u32 = null,
 
@@ -207,13 +210,17 @@ pub fn serveUnified(
         const ink = try allocator.create(InklingBundle);
         errdefer allocator.destroy(ink);
 
+        const ink_meta = ink_weights.detectModelMeta(allocator, m_dir);
+        const eff_ink_ctx: u32 = if (cfg.inkling_ctx_explicit) cfg.inkling_ctx else ink_meta.model_max_length;
+        const eff_ink_id: []const u8 = cfg.inkling_model_id orelse ink_meta.default_model_id;
+
         const tok_path = try ink_st.joinPathZ(allocator, m_dir, "tokenizer.json");
         defer allocator.free(tok_path);
         ink.tok = try ink_tok.Tokenizer.initFromFile(allocator, tok_path);
         errdefer ink.tok.deinit();
 
         ink.eng = try ink_engine.Engine.init(allocator, m_dir, .{
-            .max_context = cfg.inkling_ctx,
+            .max_context = eff_ink_ctx,
             .kv_mode = cfg.inkling_kv,
             .load_dspark = (cfg.inkling_draft_depth == null or cfg.inkling_draft_depth.? > 0),
             .fixed_draft_depth = cfg.inkling_draft_depth,
@@ -227,7 +234,7 @@ pub fn serveUnified(
         ink.mutex = .init;
         ink.srv = ink_server.Server.init(
             allocator,
-            .{ .host = cfg.host, .port = cfg.port, .model_id = "inkling-2-mini" },
+            .{ .host = cfg.host, .port = cfg.port, .model_id = eff_ink_id },
             &ink.bridge,
             ink_engine.ServerEngineContext.generateCallback,
             &ink.tok,
@@ -612,8 +619,8 @@ fn writeUnifiedModels(rctx: anytype, w: *std.Io.Writer) !void {
         items[n] = .{ .id = "Qwen4-35B-A3B", .name = "Qwen4-35B-A3B", .modality = "text" };
         n += 1;
     }
-    if (rctx.ink != null) {
-        items[n] = .{ .id = "inkling-2-mini", .name = "inkling-2-mini", .modality = "text" };
+    if (rctx.ink) |ink| {
+        items[n] = .{ .id = ink.srv.config.model_id, .name = ink.srv.config.model_id, .modality = "text" };
         n += 1;
     }
     if (rctx.jev) |jb| {

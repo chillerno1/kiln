@@ -65,6 +65,11 @@ pub const ChatRequest = struct {
     enable_thinking: bool = true,
     prefill_assistant_text: bool = false,
     tools_declare_json: ?[]const u8 = null,
+    /// Raw text completion fields (`POST /v1/completions` — bypasses chat template & control-tag parser).
+    raw_prompt: ?[]const u8 = null,
+    raw_prompt_tokens: ?[]const u32 = null,
+    stop_sequences: []const []const u8 = &.{},
+    echo: bool = false,
 };
 
 pub const GenerationStats = struct {
@@ -458,6 +463,7 @@ pub fn parseChatRequest(allocator: Allocator, body: []const u8) !ChatRequest {
     const obj = parsed.value.object;
 
     var req = ChatRequest{
+        .model = "",
         .messages = &.{},
     };
 
@@ -695,6 +701,207 @@ pub fn parseChatRequest(allocator: Allocator, body: []const u8) !ChatRequest {
     req.messages = msgs;
     return req;
 }
+
+/// Parses an OpenAI `POST /v1/completions` request body (`prompt` as string or token-ID array,
+/// optional `stop` string/array, `echo`, `max_tokens`, `stream`, and `stream_options.include_usage`).
+pub fn parseCompletionRequest(allocator: Allocator, body: []const u8) !ChatRequest {
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
+    if (parsed.value != .object) return error.InvalidRequestJson;
+    const obj = parsed.value.object;
+
+    var req = ChatRequest{
+        .model = "",
+        .messages = &.{},
+        .enable_thinking = false,
+        .reasoning_effort = "none",
+    };
+
+    if (obj.get("model")) |v| {
+        if (v == .string) req.model = v.string;
+    }
+    if (obj.get("max_completion_tokens")) |v| {
+        if (v != .null) req.max_tokens = try jsonToU32(v);
+    } else if (obj.get("max_tokens")) |v| {
+        if (v != .null) req.max_tokens = try jsonToU32(v);
+    }
+    if (obj.get("temperature")) |v| {
+        req.temperature = try jsonToF32(v);
+    }
+    if (obj.get("top_p")) |v| {
+        req.top_p = try jsonToF32(v);
+    }
+    if (obj.get("stream")) |v| {
+        if (v == .bool) req.stream = v.bool;
+    }
+    if (obj.get("stream_options")) |v| {
+        if (v == .object) {
+            if (v.object.get("include_usage")) |iu| {
+                if (iu == .bool) req.stream_include_usage = iu.bool;
+            }
+        }
+    }
+    if (obj.get("echo")) |v| {
+        if (v == .bool) req.echo = v.bool;
+    }
+
+    const prompt_val = obj.get("prompt") orelse return error.MissingPrompt;
+    switch (prompt_val) {
+        .string => |s| req.raw_prompt = s,
+        .array => |arr| {
+            if (arr.items.len == 0) {
+                req.raw_prompt = "";
+            } else if (arr.items[0] == .string) {
+                req.raw_prompt = arr.items[0].string;
+            } else {
+                const ids = try allocator.alloc(u32, arr.items.len);
+                for (arr.items, 0..) |item, idx| {
+                    if (item != .integer or item.integer < 0 or item.integer > std.math.maxInt(u32)) {
+                        return error.InvalidPromptTokens;
+                    }
+                    ids[idx] = @intCast(item.integer);
+                }
+                req.raw_prompt_tokens = ids;
+            }
+        },
+        else => return error.InvalidPrompt,
+    }
+
+    if (obj.get("stop")) |sv| {
+        switch (sv) {
+            .null => {},
+            .string => |s| {
+                if (s.len > 0) {
+                    const stops = try allocator.alloc([]const u8, 1);
+                    stops[0] = s;
+                    req.stop_sequences = stops;
+                }
+            },
+            .array => |arr| {
+                var stops: std.ArrayList([]const u8) = .empty;
+                for (arr.items) |item| {
+                    if (item != .string) return error.InvalidStopSequence;
+                    if (item.string.len > 0) try stops.append(allocator, item.string);
+                }
+                req.stop_sequences = try stops.toOwnedSlice(allocator);
+            },
+            else => return error.InvalidStopSequence,
+        }
+    }
+
+    return req;
+}
+
+/// Raw UTF-8 completion stream processor for `POST /v1/completions` (and raw base-model CLI runs).
+/// Suppresses EOS markers (`<|endoftext|>` / `<|content_model_end_sampling|>`), holds back
+/// partial UTF-8 codepoints and potential `stop` sequence prefixes across token boundaries,
+/// and halts generation immediately when a `stop` string matches.
+pub const RawCompletionStreamer = struct {
+    pub const EmitFn = *const fn (ctx: *anyopaque, utf8_text: []const u8) anyerror!void;
+
+    alloc: Allocator,
+    stops: []const []const u8,
+    max_stop_len: usize,
+    emit_ctx: *anyopaque,
+    emit_fn: EmitFn,
+    pending: std.ArrayList(u8) = .empty,
+    done: bool = false,
+    stopped_by_stop_seq: bool = false,
+
+    pub fn init(
+        alloc: Allocator,
+        stops: []const []const u8,
+        emit_ctx: *anyopaque,
+        emit_fn: EmitFn,
+    ) RawCompletionStreamer {
+        var max_len: usize = 0;
+        for (stops) |s| {
+            if (s.len > max_len) max_len = s.len;
+        }
+        return .{
+            .alloc = alloc,
+            .stops = stops,
+            .max_stop_len = max_len,
+            .emit_ctx = emit_ctx,
+            .emit_fn = emit_fn,
+        };
+    }
+
+    pub fn feedToken(self: *RawCompletionStreamer, tok: *const tokenizer.Tokenizer, id: u32) !bool {
+        if (self.done) return false;
+        if (id == SpecialTokens.endoftext or id == SpecialTokens.content_model_end_sampling) {
+            self.done = true;
+            return false;
+        }
+        var buf: [256]u8 = undefined;
+        const decoded = tok.decodeTokenBytes(id, &buf);
+        return self.feedBytes(decoded);
+    }
+
+    pub fn feedBytes(self: *RawCompletionStreamer, raw: []const u8) !bool {
+        if (self.done) return false;
+        if (std.mem.eql(u8, raw, "<|endoftext|>") or std.mem.eql(u8, raw, "<|content_model_end_sampling|>")) {
+            self.done = true;
+            return false;
+        }
+        if (raw.len == 0) return true;
+
+        try self.pending.appendSlice(self.alloc, raw);
+
+        // Check for earliest stop-sequence match in `pending`
+        var earliest_pos: ?usize = null;
+        for (self.stops) |stop| {
+            if (stop.len == 0) continue;
+            if (std.mem.indexOf(u8, self.pending.items, stop)) |pos| {
+                if (earliest_pos == null or pos < earliest_pos.?) {
+                    earliest_pos = pos;
+                }
+            }
+        }
+        if (earliest_pos) |pos| {
+            self.pending.items.len = pos;
+            self.done = true;
+            self.stopped_by_stop_seq = true;
+            try self.flushAll();
+            return false;
+        }
+
+        // Hold back at most `max_stop_len - 1` bytes so multi-token stop sequences never leak partially
+        const holdback: usize = if (self.max_stop_len > 1) self.max_stop_len - 1 else 0;
+        if (self.pending.items.len <= holdback) return true;
+
+        const safe_end = self.pending.items.len - holdback;
+        const utf8_end = findCompleteUtf8Prefix(self.pending.items[0..safe_end]);
+        if (utf8_end > 0) {
+            try self.emit_fn(self.emit_ctx, self.pending.items[0..utf8_end]);
+            const rem = self.pending.items.len - utf8_end;
+            if (rem > 0) {
+                std.mem.copyForwards(u8, self.pending.items[0..rem], self.pending.items[utf8_end..]);
+            }
+            self.pending.items.len = rem;
+        }
+        return true;
+    }
+
+    pub fn finish(self: *RawCompletionStreamer) !void {
+        try self.flushAll();
+    }
+
+    fn flushAll(self: *RawCompletionStreamer) !void {
+        if (self.pending.items.len > 0) {
+            const items = self.pending.items;
+            if (std.unicode.utf8ValidateSlice(items)) {
+                try self.emit_fn(self.emit_ctx, items);
+            } else {
+                const valid_prefix = findCompleteUtf8Prefix(items);
+                if (valid_prefix > 0 and std.unicode.utf8ValidateSlice(items[0..valid_prefix])) {
+                    try self.emit_fn(self.emit_ctx, items[0..valid_prefix]);
+                }
+                try self.emit_fn(self.emit_ctx, "\xEF\xBF\xBD");
+            }
+            self.pending.clearRetainingCapacity();
+        }
+    }
+};
 
 pub fn appendCanonicalJsonValue(allocator: Allocator, out: *std.ArrayList(u8), val: std.json.Value) !void {
     switch (val) {
@@ -1207,9 +1414,10 @@ pub const Server = struct {
     pub fn dispatchPreRead(self: *Server, client_fd: c_int, method: []const u8, full_path: []const u8, body: []const u8) !void {
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
+        const clean_path = if (std.mem.indexOfScalar(u8, full_path, '?')) |q| full_path[0..q] else full_path;
         _ = try self.dispatchRequest(client_fd, arena.allocator(), .{
             .method = method,
-            .path = full_path,
+            .path = clean_path,
             .body = body,
             .keep_alive = false,
             .consumed_bytes = 0,
@@ -1467,6 +1675,30 @@ pub const Server = struct {
                 return try self.handleStreamingCompletion(fd, req_alloc, &chat_req, req_id, created, model_name);
             } else {
                 return try self.handleNonStreamingCompletion(fd, req_alloc, &chat_req, req_id, created, model_name);
+            }
+        }
+
+        if (std.mem.eql(u8, http_req.method, "POST") and
+            (std.mem.eql(u8, http_req.path, "/v1/completions") or std.mem.eql(u8, http_req.path, "/completions")))
+        {
+            const comp_req = parseCompletionRequest(req_alloc, http_req.body) catch |err| {
+                var err_body: std.ArrayList(u8) = .empty;
+                try err_body.appendSlice(req_alloc, "{\"error\":{\"message\":");
+                try appendJsonString(req_alloc, &err_body, @errorName(err));
+                try err_body.appendSlice(req_alloc, ",\"type\":\"invalid_request_error\"}}");
+                try sendJsonResponse(fd, req_alloc, "400 Bad Request", err_body.items);
+                return true;
+            };
+
+            self.req_counter += 1;
+            const req_id = self.req_counter;
+            const created: i64 = @intCast(c.time(null));
+            const model_name = if (comp_req.model.len > 0) comp_req.model else self.config.model_id;
+
+            if (comp_req.stream) {
+                return try self.handleStreamingTextCompletion(fd, req_alloc, &comp_req, req_id, created, model_name);
+            } else {
+                return try self.handleNonStreamingTextCompletion(fd, req_alloc, &comp_req, req_id, created, model_name);
             }
         }
 
@@ -1841,6 +2073,240 @@ pub const Server = struct {
             try appendIncompleteToolCallJson(req_alloc, &body, inc, finish_reason);
         }
         try body.appendSlice(req_alloc, "}],");
+        try appendUsageAndStats(req_alloc, &body, stats);
+        try body.appendSlice(req_alloc, "}");
+
+        try sendJsonResponse(fd, req_alloc, "200 OK", body.items);
+        return true;
+    }
+
+    const RawSseBridge = struct {
+        fd: c_int,
+        alloc: Allocator,
+        req_id: u64,
+        created: i64,
+        model_name: []const u8,
+        tok: ?*const tokenizer.Tokenizer,
+        streamer: RawCompletionStreamer = undefined,
+        scratch: std.ArrayList(u8) = .empty,
+        last_write_sec: i64 = 0,
+        write_failed: bool = false,
+
+        fn maybeSendKeepAlive(self: *RawSseBridge) !void {
+            const now = c.time(null);
+            if (self.last_write_sec > 0 and now - self.last_write_sec >= 15) {
+                writeAll(self.fd, ": keep-alive\n\n") catch |err| {
+                    self.write_failed = true;
+                    return err;
+                };
+                self.last_write_sec = now;
+            }
+        }
+
+        fn onText(ctx_ptr: *anyopaque, utf8_text: []const u8) !void {
+            const self: *RawSseBridge = @ptrCast(@alignCast(ctx_ptr));
+            if (utf8_text.len == 0) return;
+
+            self.scratch.clearRetainingCapacity();
+            try self.scratch.appendSlice(self.alloc, "data: {\"id\":\"cmpl-");
+            try appendFmt(self.alloc, &self.scratch, "{d}", .{self.req_id});
+            try self.scratch.appendSlice(self.alloc, "\",\"object\":\"text_completion\",\"created\":");
+            try appendFmt(self.alloc, &self.scratch, "{d}", .{self.created});
+            try self.scratch.appendSlice(self.alloc, ",\"model\":");
+            try appendJsonString(self.alloc, &self.scratch, self.model_name);
+            try self.scratch.appendSlice(self.alloc, ",\"choices\":[{\"index\":0,\"text\":");
+            try appendJsonString(self.alloc, &self.scratch, utf8_text);
+            try self.scratch.appendSlice(self.alloc, ",\"logprobs\":null,\"finish_reason\":null}]}\n\n");
+
+            writeAll(self.fd, self.scratch.items) catch |err| {
+                self.write_failed = true;
+                return err;
+            };
+            self.last_write_sec = c.time(null);
+        }
+
+        fn onBytes(ctx_ptr: *anyopaque, bytes: []const u8) !bool {
+            const self: *RawSseBridge = @ptrCast(@alignCast(ctx_ptr));
+            if (self.write_failed) return false;
+            try self.maybeSendKeepAlive();
+            return self.streamer.feedBytes(bytes);
+        }
+
+        fn onTokenId(ctx_ptr: *anyopaque, id: u32) !bool {
+            const self: *RawSseBridge = @ptrCast(@alignCast(ctx_ptr));
+            if (self.write_failed) return false;
+            try self.maybeSendKeepAlive();
+            if (self.tok) |t| return self.streamer.feedToken(t, id);
+            return false;
+        }
+    };
+
+    fn resolveEchoPrefix(self: *const Server, req_alloc: Allocator, comp_req: *const ChatRequest) ![]const u8 {
+        if (!comp_req.echo) return "";
+        if (comp_req.raw_prompt) |rp| return rp;
+        if (comp_req.raw_prompt_tokens) |ids| {
+            if (self.tok) |t| return try t.decode(req_alloc, ids, false);
+        }
+        return "";
+    }
+
+    fn handleStreamingTextCompletion(
+        self: *Server,
+        fd: c_int,
+        req_alloc: Allocator,
+        comp_req: *const ChatRequest,
+        req_id: u64,
+        created: i64,
+        model_name: []const u8,
+    ) !bool {
+        try writeAll(
+            fd,
+            "HTTP/1.1 200 OK\r\n" ++
+                "Content-Type: text/event-stream; charset=utf-8\r\n" ++
+                "Cache-Control: no-cache\r\n" ++
+                "Connection: keep-alive\r\n" ++
+                "Access-Control-Allow-Origin: *\r\n" ++
+                "X-Accel-Buffering: no\r\n\r\n",
+        );
+
+        var bridge = RawSseBridge{
+            .fd = fd,
+            .alloc = req_alloc,
+            .req_id = req_id,
+            .created = created,
+            .model_name = model_name,
+            .tok = self.tok,
+            .last_write_sec = c.time(null),
+        };
+        bridge.streamer = RawCompletionStreamer.init(req_alloc, comp_req.stop_sequences, &bridge, RawSseBridge.onText);
+
+        const echo_prefix = try self.resolveEchoPrefix(req_alloc, comp_req);
+        if (echo_prefix.len > 0) {
+            RawSseBridge.onText(&bridge, echo_prefix) catch {
+                return false;
+            };
+        }
+
+        const sink = TokenSink{
+            .ctx = &bridge,
+            .on_bytes_fn = RawSseBridge.onBytes,
+            .on_token_id_fn = if (self.tok != null) RawSseBridge.onTokenId else null,
+        };
+
+        const stats = self.generate_fn(self.engine_ctx, req_alloc, comp_req, sink) catch |err| {
+            if (bridge.write_failed) return false;
+            return err;
+        };
+        if (bridge.write_failed) return false;
+
+        try bridge.streamer.finish();
+
+        const stopped = stats.stopped_by_eos or bridge.streamer.done or bridge.streamer.stopped_by_stop_seq;
+        const hit_len_cap = (!stopped and comp_req.max_tokens > 0 and stats.completion_tokens >= comp_req.max_tokens);
+        const finish_reason = if (hit_len_cap) "length" else "stop";
+
+        bridge.scratch.clearRetainingCapacity();
+        try bridge.scratch.appendSlice(req_alloc, "data: {\"id\":\"cmpl-");
+        try appendFmt(req_alloc, &bridge.scratch, "{d}", .{req_id});
+        try bridge.scratch.appendSlice(req_alloc, "\",\"object\":\"text_completion\",\"created\":");
+        try appendFmt(req_alloc, &bridge.scratch, "{d}", .{created});
+        try bridge.scratch.appendSlice(req_alloc, ",\"model\":");
+        try appendJsonString(req_alloc, &bridge.scratch, model_name);
+        try bridge.scratch.appendSlice(req_alloc, ",\"choices\":[{\"index\":0,\"text\":\"\",\"logprobs\":null,\"finish_reason\":\"");
+        try bridge.scratch.appendSlice(req_alloc, finish_reason);
+        try bridge.scratch.appendSlice(req_alloc, "\"}]");
+        if (comp_req.stream_include_usage) {
+            try bridge.scratch.append(req_alloc, ',');
+            try appendUsageAndStats(req_alloc, &bridge.scratch, stats);
+        }
+        try bridge.scratch.appendSlice(req_alloc, "}\n\n");
+        try writeAll(fd, bridge.scratch.items);
+
+        try writeAll(fd, "data: [DONE]\n\n");
+        return true;
+    }
+
+    const RawNonStreamCollector = struct {
+        alloc: Allocator,
+        tok: ?*const tokenizer.Tokenizer,
+        streamer: RawCompletionStreamer = undefined,
+        text: std.ArrayList(u8) = .empty,
+
+        fn onText(ctx_ptr: *anyopaque, utf8_text: []const u8) !void {
+            const self: *RawNonStreamCollector = @ptrCast(@alignCast(ctx_ptr));
+            try self.text.appendSlice(self.alloc, utf8_text);
+        }
+
+        fn onBytes(ctx_ptr: *anyopaque, bytes: []const u8) !bool {
+            const self: *RawNonStreamCollector = @ptrCast(@alignCast(ctx_ptr));
+            return self.streamer.feedBytes(bytes);
+        }
+
+        fn onTokenId(ctx_ptr: *anyopaque, id: u32) !bool {
+            const self: *RawNonStreamCollector = @ptrCast(@alignCast(ctx_ptr));
+            if (self.tok) |t| return self.streamer.feedToken(t, id);
+            return false;
+        }
+    };
+
+    fn handleNonStreamingTextCompletion(
+        self: *Server,
+        fd: c_int,
+        req_alloc: Allocator,
+        comp_req: *const ChatRequest,
+        req_id: u64,
+        created: i64,
+        model_name: []const u8,
+    ) !bool {
+        var collector = RawNonStreamCollector{
+            .alloc = req_alloc,
+            .tok = self.tok,
+        };
+        collector.streamer = RawCompletionStreamer.init(
+            req_alloc,
+            comp_req.stop_sequences,
+            &collector,
+            RawNonStreamCollector.onText,
+        );
+
+        const echo_prefix = try self.resolveEchoPrefix(req_alloc, comp_req);
+        if (echo_prefix.len > 0) {
+            try collector.text.appendSlice(req_alloc, echo_prefix);
+        }
+
+        const sink = TokenSink{
+            .ctx = &collector,
+            .on_bytes_fn = RawNonStreamCollector.onBytes,
+            .on_token_id_fn = if (self.tok != null) RawNonStreamCollector.onTokenId else null,
+        };
+
+        const stats = self.generate_fn(self.engine_ctx, req_alloc, comp_req, sink) catch |err| {
+            var err_body: std.ArrayList(u8) = .empty;
+            try err_body.appendSlice(req_alloc, "{\"error\":{\"message\":");
+            try appendJsonString(req_alloc, &err_body, @errorName(err));
+            try err_body.appendSlice(req_alloc, ",\"type\":\"server_error\"}}");
+            try sendJsonResponse(fd, req_alloc, "500 Internal Server Error", err_body.items);
+            return true;
+        };
+
+        try collector.streamer.finish();
+
+        const stopped = stats.stopped_by_eos or collector.streamer.done or collector.streamer.stopped_by_stop_seq;
+        const hit_len_cap = (!stopped and comp_req.max_tokens > 0 and stats.completion_tokens >= comp_req.max_tokens);
+        const finish_reason = if (hit_len_cap) "length" else "stop";
+
+        var body: std.ArrayList(u8) = .empty;
+        try body.appendSlice(req_alloc, "{\"id\":\"cmpl-");
+        try appendFmt(req_alloc, &body, "{d}", .{req_id});
+        try body.appendSlice(req_alloc, "\",\"object\":\"text_completion\",\"created\":");
+        try appendFmt(req_alloc, &body, "{d}", .{created});
+        try body.appendSlice(req_alloc, ",\"model\":");
+        try appendJsonString(req_alloc, &body, model_name);
+        try body.appendSlice(req_alloc, ",\"choices\":[{\"index\":0,\"text\":");
+        try appendJsonString(req_alloc, &body, collector.text.items);
+        try body.appendSlice(req_alloc, ",\"logprobs\":null,\"finish_reason\":\"");
+        try body.appendSlice(req_alloc, finish_reason);
+        try body.appendSlice(req_alloc, "\"}],");
         try appendUsageAndStats(req_alloc, &body, stats);
         try body.appendSlice(req_alloc, "}");
 
@@ -2249,4 +2715,52 @@ test "InklingToolDeltaStreamer incremental tool_calls streaming & max_tokens tru
     try p.finish();
     try std.testing.expect(!d.saw_tool_end);
     try std.testing.expect(p.truncated_in_tool_json);
+}
+
+test "parseCompletionRequest and RawCompletionStreamer stop-sequence & UTF-8 boundary handling" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const r1 = try parseCompletionRequest(
+        alloc,
+        "{\"model\":\"inkling-2-mini-base\",\"prompt\":\"Once upon a time\",\"max_tokens\":32,\"stop\":[\"\\n\\n\",\"###\"],\"echo\":true}",
+    );
+    try std.testing.expectEqualStrings("inkling-2-mini-base", r1.model);
+    try std.testing.expectEqualStrings("Once upon a time", r1.raw_prompt.?);
+    try std.testing.expectEqual(@as(u32, 32), r1.max_tokens);
+    try std.testing.expectEqual(@as(usize, 2), r1.stop_sequences.len);
+    try std.testing.expectEqualStrings("\n\n", r1.stop_sequences[0]);
+    try std.testing.expectEqualStrings("###", r1.stop_sequences[1]);
+    try std.testing.expect(r1.echo);
+
+    const r2 = try parseCompletionRequest(
+        alloc,
+        "{\"prompt\":[10,20,30],\"stop\":\"END\",\"stream\":true}",
+    );
+    try std.testing.expect(r2.raw_prompt == null);
+    try std.testing.expectEqualSlices(u32, &.{ 10, 20, 30 }, r2.raw_prompt_tokens.?);
+    try std.testing.expectEqual(@as(usize, 1), r2.stop_sequences.len);
+    try std.testing.expectEqualStrings("END", r2.stop_sequences[0]);
+    try std.testing.expect(r2.stream);
+
+    const Collector = struct {
+        buf: std.ArrayList(u8) = .empty,
+        alloc: Allocator,
+        fn onText(ctx: *anyopaque, s: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            try std.testing.expect(std.unicode.utf8ValidateSlice(s));
+            try self.buf.appendSlice(self.alloc, s);
+        }
+    };
+    var col = Collector{ .alloc = alloc };
+    var streamer = RawCompletionStreamer.init(alloc, &.{ "\n\n", "###" }, &col, Collector.onText);
+
+    // Split a 4-byte emoji `\xF0\x9F\x8E\x89` across chunks, followed by a split `###` stop sequence
+    try std.testing.expect(try streamer.feedBytes("Hello \xF0\x9F"));
+    try std.testing.expect(try streamer.feedBytes("\x8E\x89 world #"));
+    try std.testing.expect(!(try streamer.feedBytes("## trailing ignored")));
+    try streamer.finish();
+    try std.testing.expect(streamer.stopped_by_stop_seq);
+    try std.testing.expectEqualStrings("Hello \xF0\x9F\x8E\x89 world ", col.buf.items);
 }

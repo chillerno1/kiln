@@ -5,6 +5,9 @@ All notable changes to `kiln` are documented in this file.
 ## [Unreleased]
 
 ### Added
+- **Native Upstream HuggingFace `Inkling-2-Mini-Base` Loader & `/v1/completions` (`engines/inkling/` & `engines/gateway.zig`):**
+  - Direct multi-threaded ingestion of upstream HuggingFace `modelopt` (`NVFP4` + `MXFP8` + `BF16`) checkpoints into `INKMAXW1` 16 KiB zero-copy `mmap` caches (`310.8 ms` warm startup, `97.7–98.9 tok/s` plain decode on M5 Ultra), preserving `lm_head.*` `Q8` LoRA overlay support.
+  - OpenAI `POST /v1/completions` (non-streaming + SSE streaming, string or token-ID-array prompts, UTF-8-safe multi-token `stop` sequences, and `echo`), raw completion mode in `kiln inkling run` (`--raw` / `--chat`), and automatic `inkling-2-mini-base` / `524,288` context metadata detection from `config.json`.
 - **Native Metal 4.0 `ace-music-v1-flash` Engine & Hill-Climb (`engines/audio/` & `engines/gateway.zig`):**
   - Direct HuggingFace `.safetensors` + `tokenizer.json` loader for `ACE-Music-V1-Flash` (`--acemusic-dir` in `kiln audio serve` and `kiln serve`).
   - Hill-climbed with load-time parallel `Q8_0` weight packing, 5-layer `Qwen3DSparkModel` single-CB speculative drafting, split-KV GQA-4 flash decoding (`405–417` music tok/s flat from `5 s` to `210 s`), zero-copy Metal 4.0 NAX FlashAttention-2 & fused BF16 DiT projections, and single-pass continuous ConvNeXt stereo vocoding (`28.19 s` / `7.42×` RT for a full `210 s` `cot=full` song, `25.06 s` / `8.37×` RT `cot=off`, `3.70 s` / `8.10×` RT for `30 s` `cot=off`).

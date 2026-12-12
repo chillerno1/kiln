@@ -34,7 +34,7 @@ OpenAI-compatible `/v1/chat/completions` and `/v1/completions` with SSE streamin
 | Engine / Model | Highlights | Measured M5 Ultra Numbers |
 |---|---|---|
 | `qwen4`<br>`Qwen4-35B-A3B` | Hybrid Gated DeltaNet + paged Sparse Attention, host-mapped PLE (`0 GiB` GPU VRAM), `W4A8`/`W8A8` INT8 NAX prefill, MTP & DFlash2 speculation, prefix cache, continuous batching; defaults to `low` effort and `T=1.0` | `175.2 tok/s` plain (`C=1`) · `249.3 tok/s` MTP · `394.6 tok/s` DFlash2 · `884.9 tok/s` @ `C=64` · `8,430` / `8,974 tok/s` 2K prefill (`Q8`/`BF16` KV) · `2.26 ms` cached TTFT · `20.41 GiB` @ `131K` `Q4` KV |
-| `inkling`<br>`inkling-2-mini` | 48-visit looped hybrid sliding-window + full causal attention, NVFP4/NAX MoE, adaptive DSpark block drafting, `/tokenize` | `311 ms` warm `mmap` startup · `94.0 tok/s` plain · `149.0 tok/s` DSpark code (`124.3 tok/s` prose) · `5,380 tok/s` 4K prefill · `24.32 GiB` total RAM @ `1M` context (`Q4` KV) |
+| `inkling`<br>`inkling-2-mini`<br>`inkling-2-mini-base` | 48-visit looped hybrid sliding-window + full causal attention, 128-expert NVFP4/NAX MoE (direct loading of `oQ4e` & upstream HF `modelopt` `NVFP4`+`MXFP8` checkpoints), adaptive DSpark block drafting, `/v1/completions` & `/tokenize` | `311 ms` warm `mmap` startup · `94.0–98.9 tok/s` plain · `149.0 tok/s` DSpark code (`124.3 tok/s` prose) · `5,380 tok/s` 4K prefill · `24.32 GiB` total RAM @ `1M` context (`Q4` KV) |
 
 ### Audio & Music Generation
 

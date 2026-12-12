@@ -1003,7 +1003,7 @@ pub const Engine = struct {
             .rows = rows,
             .out_dim = ql.out_dim,
             .in_dim = ql.in_dim,
-            .mode = @intFromEnum(ql.mode),
+            .mode = @backingInt(ql.mode),
         };
         self.setBytes(InkGemmParams, &p, 5);
         if (rows <= 8) {
@@ -1366,7 +1366,7 @@ pub const Engine = struct {
             .gate_stride = gate_stride,
             .gate_offset = gate_offset,
             .sink_offset = sink_offset,
-            .kv_mode = @intFromEnum(self.arena.kv_mode),
+            .kv_mode = @backingInt(self.arena.kv_mode),
         };
 
         if (rows >= self.config.flash_prefill_min_rows) {
@@ -1705,7 +1705,7 @@ pub const Engine = struct {
                 .r_in_offset = r_in_offset,
                 .kv_cap = kv_cap,
                 .kv_write_pos = kv_write_pos,
-                .kv_mode = @intFromEnum(self.arena.kv_mode),
+                .kv_mode = @backingInt(self.arena.kv_mode),
             };
             self.setBytes(InkQkvPrepParams, &qkp, 10);
             c.ink_metal_dispatch_threadgroups(self.ctx, self.kernels.qkv_prep, 3, rows, 1, 256, 1, 1);
@@ -1800,7 +1800,7 @@ pub const Engine = struct {
             // MoE: 32-core parallel router (rows <= 8) / Metal 4 NAX router (rows > 8) -> Decode/Verify vs NAX Prefill!
             const moe_p = InkMoeParams{
                 .rows = rows,
-                .mode = @intFromEnum(lw.w13.mode),
+                .mode = @backingInt(lw.w13.mode),
                 ._pad0 = 1,
             };
             self.setABuf(self.arena.xq_bf16, 0);
@@ -2214,8 +2214,8 @@ pub const Engine = struct {
             const mkp = InkMarkovParams{
                 .step = step,
                 .draft_vocab = Arch.unpadded_vocab_size,
-                .rnn_mode = @intFromEnum(dw.rnn_proj.mode),
-                .fold_mode = @intFromEnum(dw.fold_weight.mode),
+                .rnn_mode = @backingInt(dw.rnn_proj.mode),
+                .fold_mode = @backingInt(dw.fold_weight.mode),
                 .use_vocab_map = 0,
                 .base_is_pruned = 0,
                 .num_score_tgs = score_tgs,
@@ -2658,7 +2658,7 @@ pub const Engine = struct {
         c.ink_metal_begin(self.ctx, 0);
         for (self.schedule) |vis| {
             const lw = &self.weights.layers[vis.layer_idx];
-            const mp = InkMoeParams{ .rows = rows, .mode = @intFromEnum(lw.w13.mode), ._pad0 = 1 };
+            const mp = InkMoeParams{ .rows = rows, .mode = @backingInt(lw.w13.mode), ._pad0 = 1 };
             if (rows <= 8) {
                 self.dispatchDecodeW13(lw, &mp);
             } else {
@@ -2687,7 +2687,7 @@ pub const Engine = struct {
         c.ink_metal_begin(self.ctx, 0);
         for (self.schedule, 0..) |vis, visit| {
             const lw = &self.weights.layers[vis.layer_idx];
-            const mp = InkMoeParams{ .rows = rows, .mode = @intFromEnum(lw.w2.mode), ._pad0 = 1 };
+            const mp = InkMoeParams{ .rows = rows, .mode = @backingInt(lw.w2.mode), ._pad0 = 1 };
             if (rows <= 8) {
                 self.dispatchDecodeW2(lw, &mp, visit, false);
             } else {
@@ -2788,16 +2788,28 @@ pub const ServerEngineContext = struct {
         sink: srv_mod.TokenSink,
     ) anyerror!srv_mod.GenerationStats {
         const self: *ServerEngineContext = @ptrCast(@alignCast(ctx_opt orelse return error.MissingEngine));
-        const prompt_text = try self.tok.formatChatPromptWithOptions(allocator, req.messages, .{
-            .reasoning_effort = req.reasoning_effort,
-            .enable_thinking = req.enable_thinking,
-            .prefill_assistant_text = req.prefill_assistant_text,
-            .tools_declare_json = req.tools_declare_json,
-        });
-        defer allocator.free(prompt_text);
+        var owned_ids: ?[]u32 = null;
+        defer if (owned_ids) |ids| allocator.free(ids);
 
-        const prompt_ids = try self.tok.encode(allocator, prompt_text);
-        defer allocator.free(prompt_ids);
+        const prompt_ids: []const u32 = if (req.raw_prompt_tokens) |ids|
+            ids
+        else if (req.raw_prompt) |rp| blk: {
+            const enc = try self.tok.encode(allocator, rp);
+            owned_ids = enc;
+            break :blk enc;
+        } else blk: {
+            const prompt_text = try self.tok.formatChatPromptWithOptions(allocator, req.messages, .{
+                .reasoning_effort = req.reasoning_effort,
+                .enable_thinking = req.enable_thinking,
+                .prefill_assistant_text = req.prefill_assistant_text,
+                .tools_declare_json = req.tools_declare_json,
+            });
+            defer allocator.free(prompt_text);
+
+            const enc = try self.tok.encode(allocator, prompt_text);
+            owned_ids = enc;
+            break :blk enc;
+        };
 
         const avail_ctx: u32 = if (self.engine.arena.full_cap > prompt_ids.len)
             self.engine.arena.full_cap - @as(u32, @intCast(prompt_ids.len))
@@ -2907,6 +2919,7 @@ test "consecutive adaptive plain steps append each DSpark capture before reuse" 
     const allocator = std.testing.allocator;
     var eng = try Engine.init(allocator, std.fs.path.dirname(cache).?, .{ .max_context = 64, .max_draft_depth = 0 });
     defer eng.deinit();
+    if (eng.weights.dspark == null) return error.SkipZigTest;
     const prompt = [_]u32{101};
     var ids: std.ArrayList(u32) = .empty;
     defer ids.deinit(allocator);

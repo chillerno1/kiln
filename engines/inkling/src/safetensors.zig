@@ -623,21 +623,33 @@ test "SafetensorSet parses real Inkling-2-Mini-oQ4e-mtp index & mtp.safetensors"
     var main_st = try SafetensorSet.openModelDir(allocator, model_dir, true);
     defer main_st.deinit();
 
-    try std.testing.expectEqual(@as(usize, 4), main_st.shards.len);
-    try std.testing.expectEqual(@as(usize, 676), main_st.count());
-    try std.testing.expectEqual(@as(usize, 422), main_st.skipped_vision_count);
-    try std.testing.expectEqual(@as(u64, 636_512_256), main_st.skipped_vision_bytes);
+    if (main_st.get("model.llm.embed.weight") != null) {
+        try std.testing.expectEqual(@as(usize, 1), main_st.shards.len);
+        try std.testing.expectEqual(@as(usize, 822), main_st.count());
+        try std.testing.expectEqual(@as(usize, 422), main_st.skipped_vision_count);
+        _ = try main_st.require("model.llm.unembed.weight", .BF16, &.{ 201024, 2304 });
+        _ = try main_st.require("model.llm.layers.0.mlp.experts.w13_weight_scale", .F8_E4M3, &.{ 128, 2304, 144 });
+        _ = try main_st.require("model.llm.layers.20.mlp.experts.w13_weight", .F8_E4M3, &.{ 128, 2304, 2304 });
+        _ = try main_st.require("model.llm.layers.6.controllers.attn.down_weight", .BF16, &.{ 64, 4608 });
+    } else {
+        try std.testing.expectEqual(@as(usize, 4), main_st.shards.len);
+        try std.testing.expectEqual(@as(usize, 676), main_st.count());
+        try std.testing.expectEqual(@as(usize, 422), main_st.skipped_vision_count);
+        try std.testing.expectEqual(@as(u64, 636_512_256), main_st.skipped_vision_bytes);
 
-    _ = try main_st.require("lm_head.weight", .U32, &.{ 201024, 576 });
-    _ = try main_st.require("model.layers.0.mlp.experts.w13.scales", .U8, &.{ 128, 2304, 144 });
-    _ = try main_st.require("model.layers.20.mlp.experts.w13.scales", .BF16, &.{ 128, 2304, 36 });
-    _ = try main_st.require("model.layers.6.loop_down", .F32, &.{ 4, 2, 2304, 64 });
+        _ = try main_st.require("lm_head.weight", .U32, &.{ 201024, 576 });
+        _ = try main_st.require("model.layers.0.mlp.experts.w13.scales", .U8, &.{ 128, 2304, 144 });
+        _ = try main_st.require("model.layers.20.mlp.experts.w13.scales", .BF16, &.{ 128, 2304, 36 });
+        _ = try main_st.require("model.layers.6.loop_down", .F32, &.{ 4, 2, 2304, 64 });
+    }
 
     var mtp_buf: [4096]u8 = undefined;
     const mtp_path = try std.fmt.bufPrint(&mtp_buf, "{s}/mtp.safetensors", .{model_dir});
-    var mtp_st = try SafetensorSet.openFile(allocator, mtp_path, true);
-    defer mtp_st.deinit();
-    try std.testing.expectEqual(@as(usize, 54), mtp_st.count());
-    _ = try mtp_st.require("fuse_weight", .BF16, &.{ 4, 4 });
-    _ = try mtp_st.require("markov_head.markov_w1.weight", .BF16, &.{ 201024, 256 });
+    if (fileExists(mtp_path)) {
+        var mtp_st = try SafetensorSet.openFile(allocator, mtp_path, true);
+        defer mtp_st.deinit();
+        try std.testing.expectEqual(@as(usize, 54), mtp_st.count());
+        _ = try mtp_st.require("fuse_weight", .BF16, &.{ 4, 4 });
+        _ = try mtp_st.require("markov_head.markov_w1.weight", .BF16, &.{ 201024, 256 });
+    }
 }

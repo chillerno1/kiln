@@ -141,6 +141,31 @@ pub const Arch = struct {
         const elem_bytes: usize = if (fp32_state) 4 else 2;
         return num_gdn_layers * gdn_num_v_heads * gdn_k_head_dim * gdn_v_head_dim * elem_bytes;
     }
+
+    /// Paged QSA indexer raw-key bytes per 16-token physical KV block per QSA layer (`16 * 128 * 2 = 4096 B`).
+    pub fn qsaIdxRawBlockBytesPerLayer(kv_block_tokens: usize) usize {
+        return kv_block_tokens * indexer_head_dim * 2;
+    }
+
+    /// Paged QSA indexer compressed block-key bytes per 16-token physical KV block per QSA layer (`4 * 128 * 2 = 1024 B`).
+    pub fn qsaIdxBlkBlockBytesPerLayer(kv_block_tokens: usize) usize {
+        return (kv_block_tokens / indexer_compress_ratio) * indexer_head_dim * 2;
+    }
+
+    /// Total paged QSA indexer bytes (`raw_k + blk_k`) per physical KV block per QSA layer (`5 KiB`).
+    pub fn qsaIdxTotalBlockBytesPerLayer(kv_block_tokens: usize) usize {
+        return qsaIdxRawBlockBytesPerLayer(kv_block_tokens) + qsaIdxBlkBlockBytesPerLayer(kv_block_tokens);
+    }
+
+    /// Total paged QSA indexer bytes (`raw_k + blk_k`) per physical KV block across all 10 QSA layers (`50 KiB`).
+    pub fn qsaIndexerBytesPerBlockAllLayers(kv_block_tokens: usize) usize {
+        return num_qsa_layers * qsaIdxTotalBlockBytesPerLayer(kv_block_tokens);
+    }
+
+    /// Total paged QSA indexer bytes per token across all 10 QSA layers (`3.125 KiB = 3200 B`).
+    pub fn qsaIndexerBytesPerTokenAllLayers() usize {
+        return num_qsa_layers * (indexer_head_dim * 2 + (indexer_head_dim * 2) / indexer_compress_ratio);
+    }
 };
 
 pub const CheckpointFormat = enum(u8) {
@@ -247,4 +272,8 @@ test "Qwen4-35B-A3B layer schedule has 30 GDN + 10 QSA and PLE on layer 1" {
     try std.testing.expectEqual(@as(usize, 1), ple_count);
     try std.testing.expectEqual(@as(usize, 60 * 1024 * 1024), Arch.gdnStateBytesPerSeq(true));
     try std.testing.expectEqual(@as(usize, 20 * 1024), KvCacheMode.bf16.bytesPerTokenAllLayers());
+    try std.testing.expectEqual(@as(usize, 4096), Arch.qsaIdxRawBlockBytesPerLayer(16));
+    try std.testing.expectEqual(@as(usize, 1024), Arch.qsaIdxBlkBlockBytesPerLayer(16));
+    try std.testing.expectEqual(@as(usize, 50 * 1024), Arch.qsaIndexerBytesPerBlockAllLayers(16));
+    try std.testing.expectEqual(@as(usize, 3200), Arch.qsaIndexerBytesPerTokenAllLayers());
 }

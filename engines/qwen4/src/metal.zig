@@ -130,10 +130,10 @@ pub const Q4QsaIdxParams = extern struct {
     rotary_dim: u32,
     compress_ratio: u32,
     block_topk: u32,
-    max_seq_len: u32,
+    max_blocks_per_seq: u32,
     rope_theta: f32,
     eps: f32,
-    _pad0: u32 = 0,
+    flags: u32 = 0,
     _pad1: u32 = 0,
     _pad2: u32 = 0,
 };
@@ -151,6 +151,25 @@ pub const Q4QsaAttnParams = extern struct {
     scale: f32,
     kv_mode: u32 = 0,
     flags: u32 = 0,
+};
+
+pub const Q4QsaRangeParams = extern struct {
+    n_tokens: u32,
+    row_offset: u32,
+    sub_rows: u32,
+    num_ranges: u32,
+    total_logical_blks: u32,
+    n_heads: u32,
+    n_kv_heads: u32,
+    head_dim: u32,
+    kv_block_tokens: u32,
+    max_blocks_per_seq: u32,
+    max_sel_blocks: u32,
+    kv_mode: u32 = 0,
+    scale: f32,
+    flags: u32 = 0,
+    _pad0: u32 = 0,
+    _pad1: u32 = 0,
 };
 
 pub const Q4MoeRouteParams = extern struct {
@@ -289,11 +308,25 @@ pub const Q4DflashWalkParams = extern struct {
     anchor_token: u32,
 };
 
+pub const Q4PipelineInfo = extern struct {
+    max_threads_per_threadgroup: u32,
+    thread_execution_width: u32,
+    static_threadgroup_memory_len: u32,
+    _pad0: u32 = 0,
+
+    pub fn checkGate(self: Q4PipelineInfo, required_threads: u32, max_sram_bytes: u32) !void {
+        if (self.thread_execution_width != 32) return error.UnexpectedSimdWidth;
+        if (self.max_threads_per_threadgroup < required_threads) return error.PipelineRegisterPressureTooHigh;
+        if (self.static_threadgroup_memory_len > max_sram_bytes) return error.PipelineThreadgroupMemoryExceeded;
+    }
+};
+
 extern "c" fn kiln_metal_init(metallib_path: [*:0]const u8) ?*Q4MetalCtx;
 extern "c" fn kiln_metal_free(ctx: *Q4MetalCtx) void;
 extern "c" fn kiln_metal_device_name(ctx: *Q4MetalCtx) [*:0]const u8;
 extern "c" fn kiln_metal_working_set_size(ctx: *Q4MetalCtx) u64;
 extern "c" fn kiln_metal_get_kernel(ctx: *Q4MetalCtx, fn_name: [*:0]const u8) c_int;
+extern "c" fn kiln_metal_pipeline_info(ctx: *Q4MetalCtx, kernel_id: c_int, out_info: *Q4PipelineInfo) bool;
 extern "c" fn kiln_metal_alloc_shared(ctx: *Q4MetalCtx, byte_len: usize) ?*Q4MetalBuf;
 extern "c" fn kiln_metal_wrap_nocopy(ctx: *Q4MetalCtx, page_aligned_ptr: *anyopaque, page_aligned_len: usize) ?*Q4MetalBuf;
 extern "c" fn kiln_metal_buf_ptr(buf: *Q4MetalBuf) ?*anyopaque;
@@ -331,6 +364,15 @@ pub inline fn q4_metal_recommended_working_set(ctx: *Q4MetalCtx) u64 {
 }
 pub inline fn q4_metal_get_kernel(ctx: *Q4MetalCtx, fn_name: [*:0]const u8) c_int {
     return kiln_metal_get_kernel(ctx, fn_name);
+}
+pub inline fn q4_metal_pipeline_info(ctx: *Q4MetalCtx, kernel_id: c_int, out_info: *Q4PipelineInfo) bool {
+    return kiln_metal_pipeline_info(ctx, kernel_id, out_info);
+}
+pub fn checkPipelineGate(ctx: *Q4MetalCtx, kernel_id: c_int, required_threads: u32, max_sram_bytes: u32) !Q4PipelineInfo {
+    var info: Q4PipelineInfo = undefined;
+    if (!kiln_metal_pipeline_info(ctx, kernel_id, &info)) return error.MetalPipelineInfoFailed;
+    try info.checkGate(required_threads, max_sram_bytes);
+    return info;
 }
 pub inline fn q4_metal_alloc_shared(ctx: *Q4MetalCtx, byte_len: usize) ?*Q4MetalBuf {
     return kiln_metal_alloc_shared(ctx, @max(byte_len, 64));

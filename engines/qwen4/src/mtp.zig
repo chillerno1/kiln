@@ -372,11 +372,11 @@ pub const MtpWeights = struct {
 
 pub const MtpState = struct {
     weights: MtpWeights,
-    // 1-layer paged QSA KV pool (reuses Engine's `block_tables`!)
+    // 1-layer paged QSA KV + paged indexer pool (reuses Engine's physical `kv_blocks` & `block_tables`!)
     k_pool: *metal.Q4MetalBuf, // [total_kv_blocks, 2, 16, 256] BF16
     v_pool: *metal.Q4MetalBuf, // [total_kv_blocks, 2, 16, 256] BF16
-    idx_raw_k: *metal.Q4MetalBuf, // [max_slots, max_seq_len, 128] BF16
-    idx_blk_k: *metal.Q4MetalBuf, // [max_slots, max_seq_len/4, 128] BF16
+    idx_raw_k: *metal.Q4MetalBuf, // [total_kv_blocks, 16, 128] BF16
+    idx_blk_k: *metal.Q4MetalBuf, // [total_kv_blocks, 4, 128] BF16
 
     // MTP fusion & single-CB autoregressive draft scratch
     emb_buf: *metal.Q4MetalBuf, // [max_rows, 2048] BF16
@@ -399,39 +399,61 @@ pub const MtpState = struct {
         allocator: std.mem.Allocator,
         ctx: *metal.Q4MetalCtx,
         model_dir: []const u8,
-        max_slots: u16,
-        max_seq_len: u32,
         total_kv_blocks: u32,
         max_rows: u32,
     ) !MtpState {
         var w = try MtpWeights.load(allocator, ctx, model_dir);
         errdefer w.deinit();
 
-        const ms: usize = max_slots;
         const mr: usize = max_rows;
         const kv_bytes = @as(usize, total_kv_blocks) * Arch.qsa_num_kv_heads * sched_mod.kv_block_tokens * Arch.qsa_head_dim * 2;
-        const idx_raw_bytes = ms * @as(usize, max_seq_len) * Arch.indexer_head_dim * 2;
-        const idx_blk_bytes = ms * (@as(usize, max_seq_len) / Arch.indexer_compress_ratio) * Arch.indexer_head_dim * 2;
+        const idx_raw_bytes = @as(usize, total_kv_blocks) * Arch.qsaIdxRawBlockBytesPerLayer(sched_mod.kv_block_tokens);
+        const idx_blk_bytes = @as(usize, total_kv_blocks) * Arch.qsaIdxBlkBlockBytesPerLayer(sched_mod.kv_block_tokens);
 
-        return .{
-            .weights = w,
-            .k_pool = try allocShared(ctx, kv_bytes),
-            .v_pool = try allocShared(ctx, kv_bytes),
-            .idx_raw_k = try allocZero(ctx, idx_raw_bytes),
-            .idx_blk_k = try allocZero(ctx, idx_blk_bytes),
-            .emb_buf = try allocShared(ctx, mr * Arch.hidden_size * 2),
-            .emb_fc_buf = try allocShared(ctx, mr * Arch.hidden_size * 2),
-            .hc_carry_buf = try allocShared(ctx, Arch.hc_dim * 2),
-            .draft_toks_buf = try allocShared(ctx, 8 * 4),
-            .step_pos_buf = try allocShared(ctx, 8 * 4),
-            .step_slot_buf = try allocShared(ctx, 8 * 4),
+        var tracked: [10]*metal.Q4MetalBuf = undefined;
+        var n_tracked: usize = 0;
+        var committed = false;
+        errdefer if (!committed) {
+            for (tracked[0..n_tracked]) |b| metal.q4_metal_buf_free(b);
         };
+        const allocS = struct {
+            fn go(c_ctx: *metal.Q4MetalCtx, tr: *[10]*metal.Q4MetalBuf, n: *usize, len: usize) !*metal.Q4MetalBuf {
+                const b = try allocShared(c_ctx, len);
+                tr[n.*] = b;
+                n.* += 1;
+                return b;
+            }
+        }.go;
+        const allocZ = struct {
+            fn go(c_ctx: *metal.Q4MetalCtx, tr: *[10]*metal.Q4MetalBuf, n: *usize, len: usize) !*metal.Q4MetalBuf {
+                const b = try allocZero(c_ctx, len);
+                tr[n.*] = b;
+                n.* += 1;
+                return b;
+            }
+        }.go;
+
+        const out = MtpState{
+            .weights = w,
+            .k_pool = try allocS(ctx, &tracked, &n_tracked, kv_bytes),
+            .v_pool = try allocS(ctx, &tracked, &n_tracked, kv_bytes),
+            .idx_raw_k = try allocZ(ctx, &tracked, &n_tracked, idx_raw_bytes),
+            .idx_blk_k = try allocZ(ctx, &tracked, &n_tracked, idx_blk_bytes),
+            .emb_buf = try allocS(ctx, &tracked, &n_tracked, mr * Arch.hidden_size * 2),
+            .emb_fc_buf = try allocS(ctx, &tracked, &n_tracked, mr * Arch.hidden_size * 2),
+            .hc_carry_buf = try allocS(ctx, &tracked, &n_tracked, Arch.hc_dim * 2),
+            .draft_toks_buf = try allocS(ctx, &tracked, &n_tracked, 8 * 4),
+            .step_pos_buf = try allocS(ctx, &tracked, &n_tracked, 8 * 4),
+            .step_slot_buf = try allocS(ctx, &tracked, &n_tracked, 8 * 4),
+        };
+        committed = true;
+        return out;
     }
 
     pub fn deinit(self: *MtpState) void {
         const bufs = [_]*metal.Q4MetalBuf{
-            self.k_pool,      self.v_pool,        self.idx_raw_k,  self.idx_blk_k,
-            self.emb_buf,     self.emb_fc_buf,    self.hc_carry_buf, self.draft_toks_buf,
+            self.k_pool,       self.v_pool,        self.idx_raw_k,    self.idx_blk_k,
+            self.emb_buf,      self.emb_fc_buf,    self.hc_carry_buf, self.draft_toks_buf,
             self.step_pos_buf, self.step_slot_buf,
         };
         for (bufs) |b| metal.q4_metal_buf_free(b);

@@ -52,6 +52,7 @@ pub const PagedKvScheduler = struct {
     total_kv_blocks: u32,
     slots: []SequenceSlot,
     free_kv_blocks: std.ArrayList(u32),
+    block_ref_counts: []u16,
     active_count: usize = 0,
 
     pub fn init(
@@ -72,6 +73,10 @@ pub const PagedKvScheduler = struct {
             };
         }
 
+        const ref_counts = try allocator.alloc(u16, total_kv_blocks);
+        errdefer allocator.free(ref_counts);
+        @memset(ref_counts, 0);
+
         var free_blocks: std.ArrayList(u32) = .empty;
         errdefer free_blocks.deinit(allocator);
         try free_blocks.ensureTotalCapacity(allocator, total_kv_blocks);
@@ -88,6 +93,7 @@ pub const PagedKvScheduler = struct {
             .total_kv_blocks = total_kv_blocks,
             .slots = slots,
             .free_kv_blocks = free_blocks,
+            .block_ref_counts = ref_counts,
         };
     }
 
@@ -95,11 +101,99 @@ pub const PagedKvScheduler = struct {
         for (self.slots) |*s| s.kv_blocks.deinit(self.allocator);
         self.allocator.free(self.slots);
         self.free_kv_blocks.deinit(self.allocator);
+        self.allocator.free(self.block_ref_counts);
         self.* = undefined;
     }
 
     pub fn freeBlocks(self: *const PagedKvScheduler) usize {
         return self.free_kv_blocks.items.len;
+    }
+
+    pub fn blockRefCount(self: *const PagedKvScheduler, blk_id: u32) u16 {
+        return self.block_ref_counts[blk_id];
+    }
+
+    pub fn isBlockShared(self: *const PagedKvScheduler, blk_id: u32) bool {
+        return self.block_ref_counts[blk_id] > 1;
+    }
+
+    pub fn allocBlock(self: *PagedKvScheduler) !u32 {
+        if (self.free_kv_blocks.items.len == 0) return error.OutOfKvBlocks;
+        const blk_id = self.free_kv_blocks.pop().?;
+        if (self.block_ref_counts[blk_id] != 0) @panic("allocBlock on non-zero refcount KV block");
+        self.block_ref_counts[blk_id] = 1;
+        return blk_id;
+    }
+
+    pub fn retainBlock(self: *PagedKvScheduler, blk_id: u32) void {
+        if (blk_id >= self.total_kv_blocks) @panic("retainBlock KV block ID out of bounds");
+        const rc = self.block_ref_counts[blk_id];
+        if (rc == 0) @panic("retainBlock on unallocated KV block");
+        if (rc == std.math.maxInt(u16)) @panic("KV block refcount overflow");
+        self.block_ref_counts[blk_id] = rc + 1;
+    }
+
+    pub fn releaseBlock(self: *PagedKvScheduler, blk_id: u32) void {
+        if (blk_id >= self.total_kv_blocks) @panic("releaseBlock KV block ID out of bounds");
+        const rc = self.block_ref_counts[blk_id];
+        if (rc == 0) @panic("releaseBlock underflow on free KV block");
+        self.block_ref_counts[blk_id] = rc - 1;
+        if (rc == 1) {
+            self.free_kv_blocks.appendAssumeCapacity(blk_id);
+        }
+    }
+
+    /// Zero-copy attach a slice of retained physical block IDs to `slot_id`.
+    pub fn attachSharedBlocks(self: *PagedKvScheduler, slot_id: u16, blocks: []const u32) !void {
+        const s = &self.slots[slot_id];
+        try s.kv_blocks.ensureTotalCapacity(self.allocator, blocks.len);
+        for (s.kv_blocks.items) |old_blk| self.releaseBlock(old_blk);
+        s.kv_blocks.clearRetainingCapacity();
+        for (blocks) |blk_id| {
+            self.retainBlock(blk_id);
+            s.kv_blocks.appendAssumeCapacity(blk_id);
+        }
+    }
+
+    /// Count total free blocks needed (new tail blocks + CoW unshare blocks) before writing `[first_write_pos .. target_seq_len)`.
+    pub fn blocksNeededForWrite(
+        self: *const PagedKvScheduler,
+        slot_id: u16,
+        first_write_pos: u32,
+        target_seq_len: u32,
+    ) usize {
+        const s = &self.slots[slot_id];
+        const needed_blocks = (@as(usize, target_seq_len) + self.block_tokens - 1) / self.block_tokens;
+        const add_count = if (needed_blocks > s.kv_blocks.items.len) needed_blocks - s.kv_blocks.items.len else 0;
+        const first_blk = @as(usize, first_write_pos) / self.block_tokens;
+        const check_end = @min(needed_blocks, s.kv_blocks.items.len);
+        var cow_count: usize = 0;
+        if (first_blk < check_end) {
+            for (s.kv_blocks.items[first_blk..check_end]) |phys| {
+                if (self.block_ref_counts[phys] > 1) cow_count += 1;
+            }
+        }
+        return add_count + cow_count;
+    }
+
+    pub const CowSwap = struct {
+        old_phys: u32,
+        new_phys: u32,
+    };
+
+    /// Copy-on-Write unshare a single logical block on `slot_id` if its physical block has `ref_count > 1`.
+    /// Returns `{ old_phys, new_phys }` when a fresh block was allocated (caller copies `old_phys -> new_phys`;
+    /// `old_phys` still has `ref_count >= 1` so its data remains pinned during the copy), or `null` if already exclusive.
+    pub fn cowReplaceBlock(self: *PagedKvScheduler, slot_id: u16, logical_blk_idx: usize) !?CowSwap {
+        const s = &self.slots[slot_id];
+        if (logical_blk_idx >= s.kv_blocks.items.len) return null;
+        const old_phys = s.kv_blocks.items[logical_blk_idx];
+        if (self.block_ref_counts[old_phys] <= 1) return null;
+        const new_phys = try self.allocBlock();
+        s.kv_blocks.items[logical_blk_idx] = new_phys;
+        self.releaseBlock(old_phys);
+        std.debug.assert(self.block_ref_counts[old_phys] >= 1);
+        return .{ .old_phys = old_phys, .new_phys = new_phys };
     }
 
     /// Zero-preemption conservative admission check: verifies `prompt_len + reserve_tokens` fits before admitting.
@@ -134,17 +228,32 @@ pub const PagedKvScheduler = struct {
 
         try s.kv_blocks.ensureTotalCapacity(self.allocator, needed);
         for (0..add_count) |_| {
-            s.kv_blocks.appendAssumeCapacity(self.free_kv_blocks.pop().?);
+            s.kv_blocks.appendAssumeCapacity(self.allocBlock() catch unreachable);
         }
+    }
+
+    /// Release any trailing physical KV blocks on `slot_id` beyond `keep_seq_len` (e.g. after speculative rollback).
+    pub fn truncateSlotKv(self: *PagedKvScheduler, slot_id: u16, keep_seq_len: u32) void {
+        const s = &self.slots[slot_id];
+        const keep_blocks = (@as(usize, keep_seq_len) + self.block_tokens - 1) / self.block_tokens;
+        while (s.kv_blocks.items.len > keep_blocks) {
+            const blk_id = s.kv_blocks.pop().?;
+            self.releaseBlock(blk_id);
+        }
+    }
+
+    pub fn releaseSlotBlocks(self: *PagedKvScheduler, slot_id: u16) void {
+        const s = &self.slots[slot_id];
+        for (s.kv_blocks.items) |blk_id| {
+            self.releaseBlock(blk_id);
+        }
+        s.kv_blocks.clearRetainingCapacity();
     }
 
     pub fn releaseSlot(self: *PagedKvScheduler, slot_id: u16) void {
         const s = &self.slots[slot_id];
         if (s.state == .free) return;
-        for (s.kv_blocks.items) |blk_id| {
-            self.free_kv_blocks.appendAssumeCapacity(blk_id);
-        }
-        s.kv_blocks.clearRetainingCapacity();
+        self.releaseSlotBlocks(slot_id);
         s.state = .free;
         s.seq_len = 0;
         s.generated_tokens = 0;

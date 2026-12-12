@@ -737,6 +737,10 @@ fn runServe(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
         .exec_mode = if (bit_locked) .bit_locked else .flash,
         .prefill_mode = prefill_mode,
         .force_rebuild_cache = rebuild_cache,
+        .auto_cap_kv_blocks = true,
+        .reserve_dflash2 = (spec_mode == .dflash2),
+        .reserve_mtp_kv = (spec_mode == .mtp),
+        .prefix_cache_entries = prefix_entries,
     });
     defer eng.deinit();
 
@@ -749,11 +753,12 @@ fn runServe(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
     }
 
     const gib = 1024.0 * 1024.0 * 1024.0;
-    stdout_print("Loaded Qwen4-35B-A3B: GPU trunk={d:.2} GiB, Host-PLE={d:.2} GiB, StatePool={d:.2} GiB ({s} KV)\n", .{
+    stdout_print("Loaded Qwen4-35B-A3B: GPU trunk={d:.2} GiB, Host-PLE={d:.2} GiB, StatePool={d:.2} GiB ({s} KV, {d} blocks)\n", .{
         @as(f64, @floatFromInt(eng.weights.mapped_len)) / gib,
         @as(f64, @floatFromInt(eng.weights.ple_host.total_host_bytes)) / gib,
-        @as(f64, @floatFromInt(eng.scheduler.estimateStateBytes(kv_mode, true))) / gib,
+        @as(f64, @floatFromInt(eng.scheduler.estimateStateBytesEx(kv_mode, true, spec_mode == .mtp))) / gib,
         @tagName(kv_mode),
+        eng.cfg.total_kv_blocks,
     });
 
     var srv = server.Server.init(allocator, .{

@@ -6,6 +6,7 @@ const spec_mod = @import("spec.zig");
 const engine_mod = @import("engine.zig");
 const sampler_mod = @import("sampler.zig");
 const prefix_mod = @import("prefix_cache.zig");
+const sched_mod = @import("scheduler.zig");
 
 const log_print = std.debug.print;
 
@@ -37,8 +38,8 @@ pub const FinishReason = enum {
             .stop => "stop",
             .length => "length",
             .tool_calls => "tool_calls",
-            .cancelled => "stop",
-            .err => "stop",
+            .cancelled => "cancelled",
+            .err => "error",
             .none => "stop",
         };
     }
@@ -680,6 +681,7 @@ const RequestState = struct {
     model_name: []u8,
     prompt_ids: []u32,
     max_tokens: u32,
+    explicit_max_tokens: bool = false,
     effort: tokenizer.ReasoningEffort,
     params: sampler_mod.SamplingParams,
     stop_seqs: [4]?[]u8 = @splat(null),
@@ -767,10 +769,20 @@ pub const Server = struct {
     }
 
     pub fn deinit(self: *Server) void {
-        self.prefix_cache.deinit();
+        self.eng.clearBlockReclaimHook();
+        self.prefix_cache.deinit(&self.eng.scheduler);
         self.pending.deinit(self.allocator);
         _ = c.pthread_cond_destroy(&self.cv);
         _ = c.pthread_mutex_destroy(&self.mu);
+    }
+
+    fn reclaimPrefixBlocks(raw: *anyopaque, eng: *engine_mod.Engine, needed_free_blocks: usize) usize {
+        const self: *Server = @ptrCast(@alignCast(raw));
+        const evicted = self.prefix_cache.evictUntilFreeBlocks(&eng.scheduler, needed_free_blocks);
+        if (evicted > 0) {
+            self.prefix_entries_gauge.store(@intCast(self.prefix_cache.count()), .release);
+        }
+        return evicted;
     }
 
     fn enqueueRequest(self: *Server, req: *RequestState) !void {
@@ -802,6 +814,12 @@ pub const Server = struct {
 
     /// Dedicated GPU continuous-batching + speculative decode scheduler loop.
     fn engineLoop(self: *Server) void {
+        self.eng.setBlockReclaimHook(.{
+            .ctx = self,
+            .reclaim_fn = Server.reclaimPrefixBlocks,
+        });
+        defer self.eng.clearBlockReclaimHook();
+
         var active: std.ArrayList(*RequestState) = .empty;
         defer active.deinit(self.allocator);
 
@@ -818,6 +836,13 @@ pub const Server = struct {
             var newly_admitted: [16]*RequestState = undefined;
             var n_new: usize = 0;
             while (active.items.len + n_new < self.cfg.max_batch and self.pending.items.len > 0 and n_new < newly_admitted.len) {
+                const cand = self.pending.items[0];
+                _ = c.pthread_mutex_lock(&cand.mu);
+                const cand_cancelled = cand.cancelled;
+                _ = c.pthread_mutex_unlock(&cand.mu);
+                if (!cand_cancelled and !self.canAdmitPending(active.items, newly_admitted[0..n_new], cand)) {
+                    break;
+                }
                 newly_admitted[n_new] = self.pending.orderedRemove(0);
                 n_new += 1;
             }
@@ -831,6 +856,16 @@ pub const Server = struct {
                 for (active.items) |act_req| self.eng.flushPendingSpec(act_req.slot_id);
             }
             for (newly_admitted[0..n_new]) |req| {
+                _ = c.pthread_mutex_lock(&req.mu);
+                const is_cancel = req.cancelled;
+                _ = c.pthread_mutex_unlock(&req.mu);
+                if (is_cancel) {
+                    _ = c.pthread_mutex_lock(&req.mu);
+                    req.finish_reason = .cancelled;
+                    _ = c.pthread_mutex_unlock(&req.mu);
+                    req.releaseSide(true);
+                    continue;
+                }
                 self.admitRequest(req, &active);
             }
 
@@ -843,7 +878,7 @@ pub const Server = struct {
                 _ = c.pthread_mutex_unlock(&req.mu);
                 if (is_cancel) {
                     self.finishActiveRequest(req, .cancelled, false);
-                    _ = active.swapRemove(idx);
+                    _ = active.orderedRemove(idx);
                 } else {
                     idx += 1;
                 }
@@ -875,8 +910,11 @@ pub const Server = struct {
                 else
                     self.eng.decodeSpecMtpStepEx(req.slot_id, req.cur_tok, d_want, sample_ctx, &emitted)) catch |err| {
                     log_print("[serve] spec step error on req {d}: {}\n", .{ req.id, err });
+                    _ = c.pthread_mutex_lock(&req.mu);
+                    req.err_msg = if (err == error.OutOfKvBlocks) "KV block pool exhausted" else "speculative decode step failed";
+                    _ = c.pthread_mutex_unlock(&req.mu);
                     self.finishActiveRequest(req, .err, false);
-                    _ = active.swapRemove(0);
+                    _ = active.orderedRemove(0);
                     continue;
                 };
                 req.ctrl.recordCycle(d_want, spec_res.accepted, @floatCast(spec_res.total_gpu_ms));
@@ -891,6 +929,7 @@ pub const Server = struct {
                         break;
                     }
                     req.out_tokens.append(req.allocator, t) catch {
+                        req.err_msg = "out of memory";
                         done_reason = .err;
                         break;
                     };
@@ -907,9 +946,48 @@ pub const Server = struct {
 
                 if (done_reason != .none) {
                     self.finishActiveRequest(req, done_reason, done_reason == .stop);
-                    _ = active.swapRemove(0);
+                    _ = active.orderedRemove(0);
                 }
             } else {
+                // Pre-flight per-slot context limit & pool block capacity so a single oversized/exhausted slot
+                // never terminates healthy peers in the batch.
+                var k_idx: usize = 0;
+                while (k_idx < active.items.len) {
+                    const req = active.items[k_idx];
+                    if (self.eng.scheduler.slots[req.slot_id].seq_len + 1 > self.eng.cfg.max_seq_len) {
+                        self.finishActiveRequest(req, .length, false);
+                        _ = active.orderedRemove(k_idx);
+                    } else {
+                        k_idx += 1;
+                    }
+                }
+                while (active.items.len > 0) {
+                    var batch_needed: usize = 0;
+                    for (active.items) |req| {
+                        const sl = &self.eng.scheduler.slots[req.slot_id];
+                        batch_needed += self.eng.scheduler.blocksNeededForWrite(req.slot_id, sl.seq_len, sl.seq_len + 1);
+                    }
+                    if (batch_needed <= self.eng.scheduler.freeKvBlocks()) break;
+                    const evicted = self.prefix_cache.evictUntilFreeBlocks(&self.eng.scheduler, batch_needed);
+                    self.prefix_entries_gauge.store(@intCast(self.prefix_cache.count()), .release);
+                    if (evicted > 0) continue;
+
+                    // Still short after draining cache: isolate and shed only the newest active request!
+                    const victim = active.pop().?;
+                    log_print("[serve] KV pool exhausted (need={d}, free={d}); shedding req {d}\n", .{
+                        batch_needed,
+                        self.eng.scheduler.freeKvBlocks(),
+                        victim.id,
+                    });
+                    _ = c.pthread_mutex_lock(&victim.mu);
+                    victim.err_msg = "KV block pool exhausted";
+                    _ = c.pthread_mutex_unlock(&victim.mu);
+                    self.finishActiveRequest(victim, .err, false);
+                }
+                self.active_slots_gauge.store(@intCast(active.items.len), .release);
+                if (active.items.len == 0) continue;
+                if (active.items.len == 1 and self.cfg.spec_mode != .off and active.items[0].spec_synced) continue;
+
                 const C = active.items.len;
                 var batch_reqs: [256]*RequestState = undefined;
                 var done_reasons: [256]FinishReason = undefined;
@@ -922,8 +1000,11 @@ pub const Server = struct {
                 }
                 const step_ms = self.eng.decodeBatch(slot_ids[0..C], in_toks[0..C], next_toks[0..C]) catch |err| {
                     log_print("[serve] decodeBatch error (C={d}): {}\n", .{ C, err });
-                    for (active.items) |req| self.finishActiveRequest(req, .err, false);
-                    active.clearRetainingCapacity();
+                    const victim = active.pop().?;
+                    _ = c.pthread_mutex_lock(&victim.mu);
+                    victim.err_msg = "decode step failed";
+                    _ = c.pthread_mutex_unlock(&victim.mu);
+                    self.finishActiveRequest(victim, .err, false);
                     continue;
                 };
 
@@ -944,12 +1025,13 @@ pub const Server = struct {
                         done_reason = .stop;
                     } else {
                         req.out_tokens.append(req.allocator, t) catch {
+                            req.err_msg = "out of memory";
                             done_reason = .err;
                         };
                         req.all_toks.append(req.allocator, t) catch {};
                         req.generated += 1;
                         req.cur_tok = t;
-                        if (req.generated >= req.max_tokens) done_reason = .length;
+                        if (req.generated >= req.max_tokens and done_reason == .none) done_reason = .length;
                     }
                     _ = c.pthread_cond_signal(&req.cv);
                     _ = c.pthread_mutex_unlock(&req.mu);
@@ -973,6 +1055,59 @@ pub const Server = struct {
 
         // Shutdown cleanup
         for (active.items) |req| self.finishActiveRequest(req, .cancelled, false);
+    }
+
+    pub const default_gen_reserve_tokens: u32 = 1024;
+
+    /// Capacity-aware concurrent admission gate:
+    /// - Always admits when no other requests are active/admitted (so a single request never starves)
+    ///   or when `cand`'s prompt is invalid (so `admitRequest` immediately rejects it cleanly).
+    /// - When concurrent peers are active, reserves each peer's currently pinned physical blocks plus
+    ///   generation runway (`max_tokens - generated` when explicit `max_tokens` was requested, or
+    ///   `default_gen_reserve_tokens` when uncapped) before admitting `cand` into the physical KV pool.
+    fn canAdmitPending(
+        self: *const Server,
+        active: []const *RequestState,
+        newly_admitted: []const *RequestState,
+        cand: *const RequestState,
+    ) bool {
+        if (active.len == 0 and newly_admitted.len == 0) return true;
+        const max_ctx = self.eng.cfg.max_seq_len;
+        if (cand.prompt_ids.len == 0 or cand.prompt_ids.len >= max_ctx) return true;
+
+        const mtp_extra: u32 = if (self.eng.mtp) |m| @intCast(@max(m.pos_offset, 0)) else 0;
+        const blk_toks: usize = sched_mod.kv_block_tokens;
+        const total_pool: usize = self.eng.cfg.total_kv_blocks;
+
+        var reserved: usize = self.eng.scheduler.activeUniqueBlocks();
+        for (active) |act| {
+            const sl = &self.eng.scheduler.slots[act.slot_id];
+            const rem_total: u32 = if (act.max_tokens > act.generated) act.max_tokens - act.generated else 0;
+            const rem_res: u32 = if (act.explicit_max_tokens) rem_total else @min(rem_total, default_gen_reserve_tokens);
+            const target_len: u32 = @min(max_ctx, sl.seq_len +| rem_res +| mtp_extra);
+            reserved +|= self.eng.scheduler.blocksNeededForWrite(act.slot_id, sl.seq_len, target_len);
+        }
+        for (newly_admitted) |nr| {
+            if (nr.prompt_ids.len == 0 or nr.prompt_ids.len >= max_ctx) continue;
+            const plen: u32 = @intCast(nr.prompt_ids.len);
+            const avail: u32 = max_ctx - plen - 1;
+            const gres: u32 = if (nr.explicit_max_tokens)
+                @min(nr.max_tokens, @max(avail, 1))
+            else
+                @min(default_gen_reserve_tokens, @max(avail, 1));
+            const target_len: usize = @min(@as(usize, max_ctx), @as(usize, plen) + gres + mtp_extra);
+            reserved +|= (target_len + blk_toks - 1) / blk_toks;
+        }
+
+        const c_plen: u32 = @intCast(cand.prompt_ids.len);
+        const c_avail: u32 = max_ctx - c_plen - 1;
+        const c_gres: u32 = if (cand.explicit_max_tokens)
+            @min(cand.max_tokens, @max(c_avail, 1))
+        else
+            @min(default_gen_reserve_tokens, @max(c_avail, 1));
+        const cand_target: usize = @min(@as(usize, max_ctx), @as(usize, c_plen) + c_gres + mtp_extra);
+        const cand_blks: usize = (cand_target + blk_toks - 1) / blk_toks;
+        return (reserved +| cand_blks) <= total_pool;
     }
 
     fn admitRequest(self: *Server, req: *RequestState, active: *std.ArrayList(*RequestState)) void {
@@ -1012,9 +1147,7 @@ pub const Server = struct {
         var rest = self.prefix_cache.restoreToSlot(self.eng, slot_id, prompt) catch prefix_mod.RestoreResult{};
         if (rest.exact_next_token != null and use_sample) {
             // Stochastic sampling needs live logits at the final prompt token; re-prefill only if cache had exact full match
-            self.eng.resetSlot(slot_id);
-            const s2 = self.eng.scheduler.acquireSlot(req.max_tokens) catch slot_id;
-            req.slot_id = s2;
+            self.eng.clearSlotStateKeepAcquired(slot_id);
             rest = .{};
         }
 
@@ -1030,7 +1163,12 @@ pub const Server = struct {
                 log_print("[serve] prefillSlot error on req {d}: {}\n", .{ req.id, err });
                 self.eng.resetSlot(slot_id);
                 _ = c.pthread_mutex_lock(&req.mu);
-                req.err_msg = "prefill failed (context/KV capacity)";
+                req.err_msg = switch (err) {
+                    error.OutOfKvBlocks => "KV block pool exhausted",
+                    error.ContextOverflow, error.EmptyPrompt => "prompt length exceeds max_seq_len",
+                    error.OutOfMemory => "out of memory",
+                    else => "prefill step failed",
+                };
                 req.finish_reason = .err;
                 _ = c.pthread_mutex_unlock(&req.mu);
                 req.releaseSide(true);
@@ -1060,19 +1198,21 @@ pub const Server = struct {
         if (first_tok == tokenizer.SpecialTokens.im_end or first_tok == tokenizer.SpecialTokens.endoftext) {
             done_reason = .stop;
         } else {
-            req.out_tokens.append(req.allocator, first_tok) catch {
+            if (req.out_tokens.append(req.allocator, first_tok)) |_| {
+                req.all_toks.append(req.allocator, first_tok) catch {};
+                req.generated = 1;
+                req.cur_tok = first_tok;
+                if (req.generated >= req.max_tokens) done_reason = .length;
+            } else |_| {
+                req.err_msg = "out of memory";
                 done_reason = .err;
-            };
-            req.all_toks.append(req.allocator, first_tok) catch {};
-            req.generated = 1;
-            req.cur_tok = first_tok;
-            if (req.generated >= req.max_tokens) done_reason = .length;
+            }
         }
         _ = c.pthread_cond_signal(&req.cv);
         _ = c.pthread_mutex_unlock(&req.mu);
 
         // Save prefix snapshot AFTER waking the client thread with token 0 so TTFT stays <50 ms!
-        if (should_save_prefix) {
+        if (should_save_prefix and done_reason != .err) {
             const lhc = self.eng.lastCapturedMtpHcRow(save_last_chunk_rows);
             self.prefix_cache.saveFromSlot(self.eng, slot_id, prompt, save_next_tok, lhc) catch {};
             self.prefix_entries_gauge.store(@intCast(self.prefix_cache.count()), .release);
@@ -1082,6 +1222,9 @@ pub const Server = struct {
             self.finishActiveRequest(req, done_reason, false);
         } else {
             active.append(self.allocator, req) catch {
+                _ = c.pthread_mutex_lock(&req.mu);
+                req.err_msg = "out of memory";
+                _ = c.pthread_mutex_unlock(&req.mu);
                 self.finishActiveRequest(req, .err, false);
             };
         }
@@ -1327,8 +1470,12 @@ pub const Server = struct {
 
         // Default uncapped up to remaining context capacity (`admitRequest` clamps to `max_seq_len - prompt_len - 1`)
         var max_tokens: u32 = self.eng.cfg.max_seq_len;
+        var explicit_max_tokens = false;
         if (obj.get("max_completion_tokens") orelse obj.get("max_tokens")) |mt| {
-            if (mt == .integer and mt.integer > 0) max_tokens = @intCast(@min(mt.integer, @as(i64, self.eng.cfg.max_seq_len)));
+            if (mt == .integer and mt.integer > 0) {
+                max_tokens = @intCast(@min(mt.integer, @as(i64, self.eng.cfg.max_seq_len)));
+                explicit_max_tokens = true;
+            }
         }
 
         var params = sampler_mod.SamplingParams{
@@ -1450,6 +1597,7 @@ pub const Server = struct {
             .model_name = try self.allocator.dupe(u8, model_req),
             .prompt_ids = prompt_ids,
             .max_tokens = max_tokens,
+            .explicit_max_tokens = explicit_max_tokens,
             .effort = effort,
             .params = params,
         };
@@ -1497,8 +1645,7 @@ pub const Server = struct {
             const pre_err = if (req.out_tokens.items.len == 0) req.err_msg else null;
             _ = c.pthread_mutex_unlock(&req.mu);
             if (pre_err) |em| {
-                const status: u16 = if (std.mem.eql(u8, em, "no free slots")) 503 else 400;
-                try sendJsonError(fd, alloc, status, em);
+                try sendJsonError(fd, alloc, httpStatusForErrMsg(em), em);
                 return;
             }
 
@@ -1631,11 +1778,14 @@ pub const Server = struct {
                 _ = sendAll(fd, chunk_buf.items);
             }
 
-            // Final finish_reason chunk + optional usage + `[DONE]`
+            // Final finish_reason chunk (or explicit SSE error frame on mid-stream error)
             _ = c.pthread_mutex_lock(&req.mu);
             const raw_fin = if (stop_hit) FinishReason.stop else req.finish_reason;
+            const mid_err = if (stop_hit) null else req.err_msg;
             const incomplete_tc = tool_streamer.incompleteInfo();
-            const fin: FinishReason = if (incomplete_tc != null and raw_fin == .length)
+            const fin: FinishReason = if (raw_fin == .err or raw_fin == .cancelled)
+                raw_fin
+            else if (incomplete_tc != null and raw_fin == .length)
                 .length
             else if (tool_call_count > 0 and raw_fin != .length)
                 .tool_calls
@@ -1645,6 +1795,16 @@ pub const Server = struct {
             const c_toks: u32 = @intCast(req.out_tokens.items.len);
             const cached_t = req.cached_tokens;
             _ = c.pthread_mutex_unlock(&req.mu);
+
+            if (fin == .err or mid_err != null) {
+                const em = mid_err orelse "generation terminated with internal error";
+                chunk_buf.clearRetainingCapacity();
+                try chunk_buf.appendSlice(alloc, "event: error\ndata: {\"error\":{\"message\":");
+                try appendJsonString(alloc, &chunk_buf, em);
+                try chunk_buf.appendSlice(alloc, ",\"type\":\"server_error\"}}\n\n");
+                _ = sendAll(fd, chunk_buf.items);
+                return;
+            }
 
             chunk_buf.clearRetainingCapacity();
             try formatSseFinal(alloc, &chunk_buf, is_chat, req_id_str, created, req.model_name, fin, incomplete_tc, include_usage, p_toks, c_toks, cached_t, reasoning_toks);
@@ -1666,9 +1826,9 @@ pub const Server = struct {
             const toks_copy = try alloc.dupe(u32, req.out_tokens.items);
             _ = c.pthread_mutex_unlock(&req.mu);
 
-            if (err_msg) |em| {
-                const status: u16 = if (std.mem.eql(u8, em, "no free slots")) 503 else 400;
-                try sendJsonError(fd, alloc, status, em);
+            if (err_msg != null or fin == .err) {
+                const em = err_msg orelse "generation terminated with internal error";
+                try sendJsonError(fd, alloc, httpStatusForErrMsg(em), em);
                 return;
             }
 
@@ -1954,6 +2114,16 @@ fn parseRequestEffort(obj: std.json.ObjectMap, default_effort: tokenizer.Reasoni
         return if (default_effort == .off) .high else default_effort;
     }
     return effort_opt orelse default_effort;
+}
+
+fn httpStatusForErrMsg(em: []const u8) u16 {
+    if (std.mem.eql(u8, em, "no free slots") or std.mem.eql(u8, em, "KV block pool exhausted")) return 503;
+    if (std.mem.eql(u8, em, "prefill step failed") or
+        std.mem.eql(u8, em, "decode step failed") or
+        std.mem.eql(u8, em, "speculative decode step failed") or
+        std.mem.eql(u8, em, "out of memory") or
+        std.mem.eql(u8, em, "generation terminated with internal error")) return 500;
+    return 400;
 }
 
 fn isSchemaStringType(schema_val: std.json.Value) bool {

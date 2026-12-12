@@ -279,49 +279,74 @@ pub const DFlash2Engine = struct {
         const P: usize = DFlash2Arch.num_proposals;
         const ring_bytes = DFlash2Arch.num_layers * ms * DFlash2Arch.window_size * DFlash2Arch.kv_dim * 2;
 
-        return .{
+        var tracked: [36]*metal.Q4MetalBuf = undefined;
+        var n_tracked: usize = 0;
+        var committed = false;
+        errdefer if (!committed) {
+            for (tracked[0..n_tracked]) |b| metal.q4_metal_buf_free(b);
+        };
+        const allocS = struct {
+            fn go(c_ctx: *metal.Q4MetalCtx, tr: *[36]*metal.Q4MetalBuf, n: *usize, len: usize) !*metal.Q4MetalBuf {
+                const b = try allocShared(c_ctx, len);
+                tr[n.*] = b;
+                n.* += 1;
+                return b;
+            }
+        }.go;
+        const allocZ = struct {
+            fn go(c_ctx: *metal.Q4MetalCtx, tr: *[36]*metal.Q4MetalBuf, n: *usize, len: usize) !*metal.Q4MetalBuf {
+                const b = try allocZero(c_ctx, len);
+                tr[n.*] = b;
+                n.* += 1;
+                return b;
+            }
+        }.go;
+
+        const out = DFlash2Engine{
             .ctx = ctx,
             .k = k,
             .weights = w,
             .max_slots = max_slots,
             .max_ctx_rows = max_ctx_rows,
 
-            .k_ring = try allocZero(ctx, ring_bytes),
-            .v_ring = try allocZero(ctx, ring_bytes),
+            .k_ring = try allocZ(ctx, &tracked, &n_tracked, ring_bytes),
+            .v_ring = try allocZ(ctx, &tracked, &n_tracked, ring_bytes),
 
-            .ctx_fc_buf = try allocShared(ctx, mcr * DFlash2Arch.hidden_size * 2),
-            .ctx_norm_buf = try allocShared(ctx, mcr * DFlash2Arch.hidden_size * 2),
-            .ctx_k_buf = try allocShared(ctx, mcr * DFlash2Arch.kv_dim * 2),
-            .ctx_v_buf = try allocShared(ctx, mcr * DFlash2Arch.kv_dim * 2),
+            .ctx_fc_buf = try allocS(ctx, &tracked, &n_tracked, mcr * DFlash2Arch.hidden_size * 2),
+            .ctx_norm_buf = try allocS(ctx, &tracked, &n_tracked, mcr * DFlash2Arch.hidden_size * 2),
+            .ctx_k_buf = try allocS(ctx, &tracked, &n_tracked, mcr * DFlash2Arch.kv_dim * 2),
+            .ctx_v_buf = try allocS(ctx, &tracked, &n_tracked, mcr * DFlash2Arch.kv_dim * 2),
 
-            .tok_ids_buf = try allocShared(ctx, B * 4),
-            .pos_buf = try allocShared(ctx, B * 4),
-            .res_buf = try allocShared(ctx, B * DFlash2Arch.hidden_size * 2),
-            .h_buf = try allocShared(ctx, B * DFlash2Arch.hidden_size * 2),
-            .h_conv_buf = try allocShared(ctx, B * DFlash2Arch.hidden_size * 2),
-            .conv_proj_buf = try allocShared(ctx, B * DFlash2Arch.conv_proj_out * 2),
-            .conv_d1_buf = try allocShared(ctx, B * DFlash2Arch.conv_taps * DFlash2Arch.conv_num_groups * 2),
-            .q_buf = try allocShared(ctx, B * DFlash2Arch.q_dim * 2),
-            .k_blk_buf = try allocShared(ctx, B * DFlash2Arch.kv_dim * 2),
-            .v_blk_buf = try allocShared(ctx, B * DFlash2Arch.kv_dim * 2),
-            .attn_out_buf = try allocShared(ctx, B * DFlash2Arch.q_dim * 2),
-            .o_out_buf = try allocShared(ctx, B * DFlash2Arch.hidden_size * 2),
-            .split_o_buf = try allocShared(ctx, B * DFlash2Arch.num_heads * 16 * DFlash2Arch.head_dim * 4),
-            .split_ml_buf = try allocShared(ctx, B * DFlash2Arch.num_heads * 16 * 8),
-            .mlp_g_buf = try allocShared(ctx, B * DFlash2Arch.inter_size * 2),
-            .mlp_u_buf = try allocShared(ctx, B * DFlash2Arch.inter_size * 2),
-            .mlp_act_buf = try allocShared(ctx, B * DFlash2Arch.inter_size * 2),
-            .mlp_out_buf = try allocShared(ctx, B * DFlash2Arch.hidden_size * 2),
+            .tok_ids_buf = try allocS(ctx, &tracked, &n_tracked, B * 4),
+            .pos_buf = try allocS(ctx, &tracked, &n_tracked, B * 4),
+            .res_buf = try allocS(ctx, &tracked, &n_tracked, B * DFlash2Arch.hidden_size * 2),
+            .h_buf = try allocS(ctx, &tracked, &n_tracked, B * DFlash2Arch.hidden_size * 2),
+            .h_conv_buf = try allocS(ctx, &tracked, &n_tracked, B * DFlash2Arch.hidden_size * 2),
+            .conv_proj_buf = try allocS(ctx, &tracked, &n_tracked, B * DFlash2Arch.conv_proj_out * 2),
+            .conv_d1_buf = try allocS(ctx, &tracked, &n_tracked, B * DFlash2Arch.conv_taps * DFlash2Arch.conv_num_groups * 2),
+            .q_buf = try allocS(ctx, &tracked, &n_tracked, B * DFlash2Arch.q_dim * 2),
+            .k_blk_buf = try allocS(ctx, &tracked, &n_tracked, B * DFlash2Arch.kv_dim * 2),
+            .v_blk_buf = try allocS(ctx, &tracked, &n_tracked, B * DFlash2Arch.kv_dim * 2),
+            .attn_out_buf = try allocS(ctx, &tracked, &n_tracked, B * DFlash2Arch.q_dim * 2),
+            .o_out_buf = try allocS(ctx, &tracked, &n_tracked, B * DFlash2Arch.hidden_size * 2),
+            .split_o_buf = try allocS(ctx, &tracked, &n_tracked, B * DFlash2Arch.num_heads * 16 * DFlash2Arch.head_dim * 4),
+            .split_ml_buf = try allocS(ctx, &tracked, &n_tracked, B * DFlash2Arch.num_heads * 16 * 8),
+            .mlp_g_buf = try allocS(ctx, &tracked, &n_tracked, B * DFlash2Arch.inter_size * 2),
+            .mlp_u_buf = try allocS(ctx, &tracked, &n_tracked, B * DFlash2Arch.inter_size * 2),
+            .mlp_act_buf = try allocS(ctx, &tracked, &n_tracked, B * DFlash2Arch.inter_size * 2),
+            .mlp_out_buf = try allocS(ctx, &tracked, &n_tracked, B * DFlash2Arch.hidden_size * 2),
 
-            .lm_xsum_buf = try allocShared(ctx, P * (DFlash2Arch.hidden_size / 64) * 4),
-            .logits_buf = try allocShared(ctx, P * Arch.vocab_size * 2),
-            .topk_pv_buf = try allocShared(ctx, P * 256 * DFlash2Arch.selector_top_k * 4),
-            .topk_pi_buf = try allocShared(ctx, P * 256 * DFlash2Arch.selector_top_k * 4),
-            .cand_ids_buf = try allocShared(ctx, P * DFlash2Arch.selector_top_k * 4),
-            .cand_vals_buf = try allocShared(ctx, P * DFlash2Arch.selector_top_k * 4),
-            .h_proj_buf = try allocShared(ctx, P * DFlash2Arch.selector_rank * 2),
-            .draft_tokens_buf = try allocShared(ctx, P * 4),
+            .lm_xsum_buf = try allocS(ctx, &tracked, &n_tracked, P * (DFlash2Arch.hidden_size / 64) * 4),
+            .logits_buf = try allocS(ctx, &tracked, &n_tracked, P * Arch.vocab_size * 2),
+            .topk_pv_buf = try allocS(ctx, &tracked, &n_tracked, P * 256 * DFlash2Arch.selector_top_k * 4),
+            .topk_pi_buf = try allocS(ctx, &tracked, &n_tracked, P * 256 * DFlash2Arch.selector_top_k * 4),
+            .cand_ids_buf = try allocS(ctx, &tracked, &n_tracked, P * DFlash2Arch.selector_top_k * 4),
+            .cand_vals_buf = try allocS(ctx, &tracked, &n_tracked, P * DFlash2Arch.selector_top_k * 4),
+            .h_proj_buf = try allocS(ctx, &tracked, &n_tracked, P * DFlash2Arch.selector_rank * 2),
+            .draft_tokens_buf = try allocS(ctx, &tracked, &n_tracked, P * 4),
         };
+        committed = true;
+        return out;
     }
 
     pub fn deinit(self: *DFlash2Engine) void {

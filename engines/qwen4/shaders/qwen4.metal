@@ -2808,16 +2808,17 @@ kernel void q4_qsa_qk_rope_append(
     }
 }
 
-// QSA Indexer Pass 1: write raw_k, normalize+RoPE q_idx [4, 128]
+// QSA Indexer Pass 1: write paged raw_k onto physical kv_blocks, normalize+RoPE q_idx [4, 128]
 // Grid: (n_tokens, 1, 1), TG: (128, 1, 1)
 kernel void q4_qsa_idx_write_q_rawk(
-    const device bfloat* idx_qk [[buffer(0)]],      // [M, 640]: 4*128 Q then 1*128 raw K
-    const device bfloat* q_ln_w [[buffer(1)]],      // [128] (1+w folded)
-    device bfloat* q_idx_out [[buffer(2)]],         // [M, 4, 128]
-    device bfloat* raw_k_cache [[buffer(3)]],       // [max_slots, max_seq_len, 128]
+    const device bfloat* idx_qk [[buffer(0)]],         // [M, 640]: 4*128 Q then 1*128 raw K
+    const device bfloat* q_ln_w [[buffer(1)]],         // [128] (1+w folded)
+    device bfloat* q_idx_out [[buffer(2)]],            // [M, 4, 128]
+    device bfloat* raw_k_cache [[buffer(3)]],          // [total_kv_blocks, 16, 128]
     const device uint32_t* slot_ids [[buffer(4)]],
     const device uint32_t* token_pos [[buffer(5)]],
-    constant Q4QsaIdxParams& p [[buffer(6)]],
+    const device uint32_t* block_tables [[buffer(6)]], // [max_slots, max_blocks_per_seq]
+    constant Q4QsaIdxParams& p [[buffer(7)]],
     uint row [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint sg_id [[simdgroup_index_in_threadgroup]],
@@ -2830,9 +2831,10 @@ kernel void q4_qsa_idx_write_q_rawk(
     const uint pos = token_pos[row];
     const device bfloat* src = idx_qk + size_t(row) * size_t((p.n_heads + 1u) * D);
 
-    // Copy raw_k into raw_k_cache[slot, pos, :]
+    // Copy raw_k into paged raw_k_cache[phys_blk, pos & 15, :]
+    const uint phys_blk = block_tables[size_t(slot) * size_t(p.max_blocks_per_seq) + (pos >> 4u)];
     const device bfloat* rk_src = src + p.n_heads * D;
-    device bfloat* rk_dst = raw_k_cache + (size_t(slot) * size_t(p.max_seq_len) + pos) * size_t(D);
+    device bfloat* rk_dst = raw_k_cache + ((size_t(phys_blk) << 4u) + (pos & 15u)) * size_t(D);
     rk_dst[tid] = rk_src[tid];
 
     // 4 simdgroups handle the 4 Q heads (1 simdgroup = 32 lanes x 4 floats = 128 dims!)
@@ -2864,33 +2866,33 @@ kernel void q4_qsa_idx_write_q_rawk(
     }
 }
 
-// QSA Indexer Pass 2: for every token at `(pos % 4) == 3`, pool its 4 raw_k rows, k_layernorm, RoPE at `pos - 3`,
-// and store into `block_k_cache[slot, pos / 4, :]`!
+// QSA Indexer Pass 2: for every token at `(pos & 3) == 3`, pool its 4 raw_k rows inside the same physical
+// 16-token KV block, k_layernorm, RoPE at `pos - 3`, and store into `block_k_cache[phys_blk, blk & 3, :]`!
 // Grid: (n_tokens, 1, 1), TG: (32, 1, 1)
 kernel void q4_qsa_idx_pool_blocks(
-    const device bfloat* raw_k_cache [[buffer(0)]],   // [max_slots, max_seq_len, 128]
-    const device bfloat* k_ln_w [[buffer(1)]],        // [128] (1+w folded)
-    device bfloat* block_k_cache [[buffer(2)]],       // [max_slots, max_seq_len / 4, 128]
+    const device bfloat* raw_k_cache [[buffer(0)]],    // [total_kv_blocks, 16, 128]
+    const device bfloat* k_ln_w [[buffer(1)]],         // [128] (1+w folded)
+    device bfloat* block_k_cache [[buffer(2)]],        // [total_kv_blocks, 4, 128]
     const device uint32_t* slot_ids [[buffer(3)]],
     const device uint32_t* token_pos [[buffer(4)]],
-    constant Q4QsaIdxParams& p [[buffer(5)]],
+    const device uint32_t* block_tables [[buffer(5)]], // [max_slots, max_blocks_per_seq]
+    constant Q4QsaIdxParams& p [[buffer(6)]],
     uint row [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]]
 ) {
     if (row >= p.n_tokens) return;
     const uint pos = token_pos[row];
-    const uint r = p.compress_ratio; // 4
-    if ((pos % r) != (r - 1u)) return;
+    if ((pos & 3u) != 3u) return;
 
     const uint D = p.head_dim; // 128
     const uint half_rot = p.rotary_dim >> 1; // 32
     const uint slot = slot_ids[row];
-    const uint blk = pos / r;
-    const uint start_pos = blk * r;
-    const uint max_blocks = p.max_seq_len / r;
+    const uint blk = pos >> 2u;
+    const uint start_pos = blk << 2u;
+    const uint phys_blk = block_tables[size_t(slot) * size_t(p.max_blocks_per_seq) + (blk >> 2u)];
 
-    const device bfloat* base = raw_k_cache + (size_t(slot) * size_t(p.max_seq_len) + start_pos) * size_t(D);
-    device bfloat* dst = block_k_cache + (size_t(slot) * size_t(max_blocks) + blk) * size_t(D);
+    const device bfloat* base = raw_k_cache + ((size_t(phys_blk) << 4u) + ((blk & 3u) << 2u)) * size_t(D);
+    device bfloat* dst = block_k_cache + ((size_t(phys_blk) << 2u) + (blk & 3u)) * size_t(D);
 
     float v[4];
     float sq = 0.0f;
@@ -2918,17 +2920,18 @@ kernel void q4_qsa_idx_pool_blocks(
     }
 }
 
-// QSA Indexer Pass 3: score complete blocks `0..n_complete-1` when `pos + 1 > token_budget (2048)`
-// and pick exact top-`block_topk (512)` block IDs + append partial tail block `n_complete`!
+// QSA Indexer Pass 3: score complete blocks `0..n_complete-1` via paged `block_tables` when `pos + 1 > token_budget (2048)`
+// and pick exact top-`block_topk (512)` logical block IDs + append partial tail block `n_complete`!
 // Grid: (n_tokens, 1, 1), TG: (256, 1, 1)
 kernel void q4_qsa_idx_select_topk(
-    const device bfloat* q_idx [[buffer(0)]],         // [M, 4, 128]
-    const device bfloat* block_k_cache [[buffer(1)]], // [max_slots, max_seq_len/4, 128]
-    device uint32_t* sel_blocks_out [[buffer(2)]],    // [M, 513]
-    device uint32_t* sel_count_out [[buffer(3)]],     // [M] (0 = dense causal <= 2048)
+    const device bfloat* q_idx [[buffer(0)]],          // [M, 4, 128]
+    const device bfloat* block_k_cache [[buffer(1)]],  // [total_kv_blocks, 4, 128]
+    device uint32_t* sel_blocks_out [[buffer(2)]],     // [M, 513]
+    device uint32_t* sel_count_out [[buffer(3)]],      // [M] (0 = dense causal <= 2048)
     const device uint32_t* slot_ids [[buffer(4)]],
     const device uint32_t* token_pos [[buffer(5)]],
-    constant Q4QsaIdxParams& p [[buffer(6)]],
+    const device uint32_t* block_tables [[buffer(6)]], // [max_slots, max_blocks_per_seq]
+    constant Q4QsaIdxParams& p [[buffer(7)]],
     uint row [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint sg_id [[simdgroup_index_in_threadgroup]],
@@ -2946,7 +2949,6 @@ kernel void q4_qsa_idx_select_topk(
     const uint slot = slot_ids[row];
     const uint r = p.compress_ratio;
     const uint n_complete = kv_len / r;
-    const uint max_blocks = p.max_seq_len / r;
     const uint D = p.head_dim; // 128
     const float inv_sqrt_d = rsqrt(float(D));
 
@@ -2964,14 +2966,15 @@ kernel void q4_qsa_idx_select_topk(
     threadgroup float s_sg_min0[8];
     threadgroup float s_base0_min;
 
-    const device bfloat* bk_slot = block_k_cache + size_t(slot) * size_t(max_blocks * D);
+    const device uint32_t* btbl = block_tables + size_t(slot) * size_t(p.max_blocks_per_seq);
 
     // Fast Chunk 0 (`base == 0`, blocks `0..511`): write directly into `buf_val[0..511]` with ZERO 55-barrier bitonic sort!
     {
         float my_min0 = INFINITY;
         for (uint j = tid; j < 512u; j += 256u) {
             if (j < n_complete) {
-                const device uint4* kb4 = (const device uint4*)(bk_slot + size_t(j) * size_t(D));
+                const uint phys_blk = btbl[j >> 2u];
+                const device uint4* kb4 = (const device uint4*)(block_k_cache + ((size_t(phys_blk) << 2u) + (j & 3u)) * size_t(D));
                 float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
                 #pragma unroll
                 for (uint u_idx = 0u; u_idx < 16u; ++u_idx) {
@@ -3014,7 +3017,8 @@ kernel void q4_qsa_idx_select_topk(
         for (uint j = tid; j < 512u; j += 256u) {
             const uint b = base + j;
             if (b < n_complete) {
-                const device uint4* kb4 = (const device uint4*)(bk_slot + size_t(b) * size_t(D));
+                const uint phys_blk = btbl[b >> 2u];
+                const device uint4* kb4 = (const device uint4*)(block_k_cache + ((size_t(phys_blk) << 2u) + (b & 3u)) * size_t(D));
                 float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
                 #pragma unroll
                 for (uint u_idx = 0u; u_idx < 16u; ++u_idx) {
@@ -3046,8 +3050,9 @@ kernel void q4_qsa_idx_select_topk(
         const float m67 = max(s_sg_max[6], s_sg_max[7]);
         const float chunk_max = max(max(m01, m23), max(m45, m67));
         const float cur_thresh = top512_sorted ? buf_val[511] : s_base0_min;
-        if (chunk_max <= cur_thresh) {
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+        const bool skip_chunk = (chunk_max <= cur_thresh);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (skip_chunk) {
             continue;
         }
         top512_sorted = true;
@@ -3072,6 +3077,37 @@ kernel void q4_qsa_idx_select_topk(
                     }
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+    }
+
+    // Sort selected top-512 block IDs ascending by block ID in SRAM (unless bit_locked flag is set).
+    // Combined with `n_complete` appended at `[block_topk]`, all `block_topk + 1` entries are strictly ascending!
+    if (top512_sorted && ((p.flags & 1u) == 0u)) {
+        if (p.block_topk < 512u) {
+            for (uint i = tid; i < 512u; i += 256u) {
+                if (i >= p.block_topk) buf_id[i] = 0xFFFFFFFFu;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        for (uint k = 2u; k <= 512u; k <<= 1u) {
+            for (uint j = k >> 1u; j > 0u; j >>= 1u) {
+                const uint lo_mask = j - 1u;
+                const uint i0 = ((tid & ~lo_mask) << 1u) | (tid & lo_mask);
+                const uint i1 = i0 | j;
+                const bool asc = ((i0 & k) == 0u);
+                const uint32_t id0 = buf_id[i0];
+                const uint32_t id1 = buf_id[i1];
+                const bool swap = asc ? (id0 > id1) : (id0 < id1);
+                if (swap) {
+                    buf_id[i0] = id1;
+                    buf_id[i1] = id0;
+                }
+                if (j <= 32u && (j > 1u || k < 64u)) {
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
+                } else {
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
             }
         }
     }
@@ -3944,6 +3980,354 @@ kernel void q4_qsa_attn_nax_sparse_gqa8(
         store_o(cO0, d_sg0);
         store_o(cO1, d_sg1);
     }
+}
+
+// 1D KV-Address-Range SLC-Sliced Metal 4.0 NAX 8:1 GQA Sparse FlashAttention (`max_pos >= 32,768`, `sparse_M >= 64`):
+// - 1D grid `(n_kv_heads * R * sub_rows, 1, 1)` ordered `tg_id = ((kvh * R + r_idx) * sub_rows) + local_row`
+//   so concurrent threadgroups share ONE KV head (`0` or `1`) and ONE `1/R` KV block-address slab `[b_lo, b_hi)` in SLC!
+// - Uses two O(log2 513) binary searches (`lower_bound`) over ascending-sorted `sel_blocks[row, 0..scnt)` to slice `[s_lo, s_hi)`.
+// - Early-exits with zero barriers on empty slices (`s_lo >= s_hi`), and streams unnormalized FP32 `range_o` sequentially by `tg_id`.
+// Grid: (n_kv_heads * R * sub_rows, 1, 1), TG: (128, 1, 1)
+kernel void q4_qsa_attn_nax_sparse_gqa8_range(
+    const device bfloat* q_in [[buffer(0)]],          // [M, 16, 256]
+    const device uint8_t* k_pool [[buffer(1)]],       // paged BF16 / Q8 / Q4 KV pool
+    const device uint8_t* v_pool [[buffer(2)]],       // paged BF16 / Q8 / Q4 KV pool
+    const device uint32_t* slot_ids [[buffer(3)]],    // [M]
+    const device uint32_t* token_pos [[buffer(4)]],   // [M]
+    const device uint32_t* block_tables [[buffer(5)]],// [max_slots, max_blocks_per_seq]
+    const device uint32_t* sel_blocks [[buffer(6)]],  // [M, 513] (sorted ascending!)
+    const device uint32_t* sel_count [[buffer(7)]],   // [M]
+    device float* range_o [[buffer(8)]],              // [n_kv_heads, R, sub_rows, 8, 256] FP32
+    device float2* range_ml [[buffer(9)]],            // [sub_rows, 16, R] (m, l) FP32
+    constant Q4QsaRangeParams& p [[buffer(10)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    constexpr uint BQ = 16u;  // rows 0..7 = GQA query heads kvh*8 + 0..7; rows 8..15 zeroed
+    constexpr uint BKV = 32u; // 8 selected 4-token blocks per NAX tile
+    constexpr uint D = 256u;
+
+    const uint sub_M = p.sub_rows;
+    const uint R = p.num_ranges;
+    if (sub_M == 0u || R == 0u) return;
+
+    const uint slice_id = tg_id / sub_M;
+    const uint local_row = tg_id - slice_id * sub_M;
+    const uint kvh = slice_id / R;
+    const uint r_idx = slice_id - kvh * R;
+    const uint row = p.row_offset + local_row;
+    if (kvh >= p.n_kv_heads || r_idx >= R || row >= p.n_tokens) return;
+
+    const uint slot = slot_ids[row];
+    const uint pos = token_pos[row];
+    const uint scnt = sel_count[row];
+    const bool is_sparse = (((p.flags & 2u) == 0u) && (scnt > 0u));
+    const device uint32_t* sblks = sel_blocks + size_t(row) * size_t(p.max_sel_blocks);
+
+    // Disjoint partition of [0, total_logical_blks) into R contiguous 4-token block ranges
+    const uint b_lo = uint((uint64_t(r_idx) * uint64_t(p.total_logical_blks)) / uint64_t(R));
+    const uint b_hi = uint((uint64_t(r_idx + 1u) * uint64_t(p.total_logical_blks)) / uint64_t(R));
+
+    auto lower_bound_blk = [&](uint lo_init, uint target) -> uint {
+        uint lo = lo_init;
+        uint hi = scnt;
+        while (lo < hi) {
+            const uint mid = (lo + hi) >> 1;
+            if (sblks[mid] < target) {
+                lo = mid + 1u;
+            } else {
+                hi = mid;
+            }
+        }
+        return lo;
+    };
+
+    uint s_lo, s_hi;
+    if (is_sparse) {
+        s_lo = (r_idx == 0u) ? 0u : lower_bound_blk(0u, b_lo);
+        s_hi = lower_bound_blk(s_lo, b_hi);
+    } else {
+        const uint dense_blks = (pos >> 2) + 1u;
+        s_lo = min(b_lo, dense_blks);
+        s_hi = min(b_hi, dense_blks);
+    }
+
+    // Fast zero-barrier early-exit on empty slice: mark (m=-INF, l=0) so combine skips reading `range_o`!
+    if (s_lo >= s_hi) {
+        if (tid < 8u) {
+            const uint h = kvh * 8u + tid;
+            range_ml[(size_t(local_row) * size_t(p.n_heads) + h) * size_t(R) + r_idx] = float2(-INFINITY, 0.0f);
+        }
+        return;
+    }
+
+    const device uint32_t* btbl = block_tables + size_t(slot) * size_t(p.max_blocks_per_seq);
+
+    // 29.25 KiB total SRAM <= 32 KiB -> zero register spill!
+    threadgroup bfloat s_Q[BQ * D];        // 8.0 KiB
+    threadgroup bfloat s_KV[BKV * D];      // 16.0 KiB
+    threadgroup float s_S[2][BQ * BKV];    // 4.0 KiB
+    threadgroup bfloat s_P[BQ * BKV];      // 1.0 KiB
+    threadgroup float s_m[8];              // 32 B
+    threadgroup float s_l[8];              // 32 B
+    threadgroup float s_alpha[8];          // 32 B
+    threadgroup uint32_t s_slot[BKV];      // 128 B
+    threadgroup uint8_t s_valid[BKV];      // 32 B
+
+    for (uint idx = tid; idx < (BQ * D) / 8u; idx += 128u) {
+        const uint qr = idx >> 5;
+        const uint c8 = (idx & 31u) << 3;
+        threadgroup uint4* dst4 = (threadgroup uint4*)(s_Q + qr * D + c8);
+        if (qr < 8u) {
+            const uint h = kvh * 8u + qr;
+            const device uint4* qp = (const device uint4*)(q_in + (size_t(row) * size_t(p.n_heads) + h) * size_t(D) + c8);
+            const uint4 u = qp[0];
+            const float4 a = float4(as_type<bfloat4>(u.xy)) * p.scale;
+            const float4 b = float4(as_type<bfloat4>(u.zw)) * p.scale;
+            dst4[0] = uint4(as_type<uint2>(bfloat4(a)), as_type<uint2>(bfloat4(b)));
+        } else {
+            dst4[0] = uint4(0u);
+        }
+    }
+    for (uint idx = tid; idx < 8u * BKV; idx += 128u) {
+        s_P[8u * BKV + idx] = bfloat(0.0f);
+    }
+    if (tid < 8u) {
+        s_m[tid] = -INFINITY;
+        s_l[tid] = 0.0f;
+        s_alpha[tid] = 1.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    auto tQ = tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>(s_Q, dextents<int, 2>(256, 16));
+    auto tKV = tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>(s_KV, dextents<int, 2>(256, 32));
+    auto tS0 = tensor<threadgroup float, dextents<int, 2>, tensor_inline>(s_S[0], dextents<int, 2>(32, 16));
+    auto tS1 = tensor<threadgroup float, dextents<int, 2>, tensor_inline>(s_S[1], dextents<int, 2>(32, 16));
+    auto tP = tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>(s_P, dextents<int, 2>(32, 16));
+
+    constexpr auto desc_qk = matmul2d_descriptor(
+        16, 16, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    constexpr auto desc_pv16 = matmul2d_descriptor(
+        16, 32, 16, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc_qk, execution_simdgroup> op_qk;
+    matmul2d<desc_pv16, execution_simdgroup> op_pv;
+
+    auto sP_ref = tP.slice<16, 16>(0, 0);
+    auto sV_ref = tKV.slice<32, 16>(0, 0);
+    auto cO0 = op_pv.get_destination_cooperative_tensor<decltype(sP_ref), decltype(sV_ref), float>();
+    auto cO1 = op_pv.get_destination_cooperative_tensor<decltype(sP_ref), decltype(sV_ref), float>();
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < cO0.get_capacity(); ++i) { cO0[i] = 0.0f; cO1[i] = 0.0f; }
+
+    const auto c0_idx = cO0.get_multidimensional_index(uint16_t(0));
+    const uint c_fn = uint(c0_idx[0]);
+    const uint r0 = uint(c0_idx[1]);
+
+    const uint sg_n = sg_id & 1u;
+    const uint sg_k = sg_id >> 1;
+    auto sQa = tQ.slice<64, 16>(int(sg_k * 128u), 0);
+    auto sQb = tQ.slice<64, 16>(int(sg_k * 128u + 64u), 0);
+    auto sS_dst = (sg_k == 0u) ? tS0.slice<16, 16>(int(sg_n * 16u), 0) : tS1.slice<16, 16>(int(sg_n * 16u), 0);
+
+    const uint d_sg0 = sg_id * 64u;
+    const uint d_sg1 = d_sg0 + 32u;
+
+    for (uint b0 = s_lo; b0 < s_hi; b0 += 8u) {
+        // Phase A: Cooperative BF16/Q8/Q4 -> BF16 unpack of up to 8 blocks (32 K rows) in [s_lo, s_hi)
+        for (uint r = sg_id; r < BKV; r += 4u) {
+            const uint b = b0 + (r >> 2);
+            const uint sub = r & 3u;
+            bool valid = false;
+            size_t slot_idx = 0ul;
+            if (b < s_hi) {
+                const uint blk_id = is_sparse ? sblks[b] : b;
+                if (blk_id != 0xFFFFFFFFu) {
+                    const uint kv_pos = (blk_id << 2) + sub;
+                    if (kv_pos <= pos) {
+                        valid = true;
+                        const uint phys_blk = btbl[blk_id >> 2];
+                        const uint off = ((blk_id & 3u) << 2) + sub;
+                        slot_idx = (size_t(phys_blk) * size_t(p.n_kv_heads) + kvh) * 16ul + off;
+                    }
+                }
+            }
+            if (lane == 0u) {
+                s_valid[r] = valid ? 1u : 0u;
+                s_slot[r] = uint32_t(slot_idx);
+            }
+            threadgroup uint4* dst4 = (threadgroup uint4*)(s_KV + r * D + lane * 8u);
+            if (valid) {
+                if (p.kv_mode == 0u) {
+                    dst4[0] = *(const device uint4*)(k_pool + slot_idx * 512ul + size_t(lane) * 16ul);
+                } else {
+                    float4 ka, kb;
+                    q4_load_kv_slot8(k_pool, slot_idx, p.kv_mode, lane, ka, kb);
+                    dst4[0] = uint4(as_type<uint2>(bfloat4(ka)), as_type<uint2>(bfloat4(kb)));
+                }
+            } else {
+                dst4[0] = uint4(0u);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Phase B: NAX Q @ K^T -> s_S[0] + s_S[1]
+        {
+            auto sKa = tKV.slice<64, 16>(int(sg_k * 128u), int(sg_n * 16u));
+            auto sKb = tKV.slice<64, 16>(int(sg_k * 128u + 64u), int(sg_n * 16u));
+            auto cS = op_qk.get_destination_cooperative_tensor<decltype(sQa), decltype(sKa), float>();
+            #pragma clang loop unroll(full)
+            for (uint16_t i = 0; i < cS.get_capacity(); ++i) cS[i] = 0.0f;
+            op_qk.run(sQa, sKa, cS);
+            op_qk.run(sQb, sKb, cS);
+            cS.store(sS_dst);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Phase C: Online Softmax across 8 GQA query heads + unpack 32 V rows into s_KV
+        const bool valid = (s_valid[lane] != 0u);
+        for (uint qr = sg_id; qr < 8u; qr += 4u) {
+            const float sc = valid ? (s_S[0][qr * BKV + lane] + s_S[1][qr * BKV + lane]) : -INFINITY;
+            const float m_tile = simd_max(sc);
+            const float m_old = s_m[qr];
+            const float m_new = max(m_old, m_tile);
+            const float alpha = (m_old == -INFINITY) ? 0.0f : metal::exp(m_old - m_new);
+            const float pw = valid ? metal::exp(sc - m_new) : 0.0f;
+            const float l_new = s_l[qr] * alpha + simd_sum(pw);
+            s_P[qr * BKV + lane] = bfloat(pw);
+            if (lane == 0u) {
+                s_m[qr] = m_new;
+                s_l[qr] = l_new;
+                s_alpha[qr] = alpha;
+            }
+        }
+        for (uint r = sg_id; r < BKV; r += 4u) {
+            threadgroup uint4* dst4 = (threadgroup uint4*)(s_KV + r * D + lane * 8u);
+            if (s_valid[r] != 0u) {
+                const size_t slot_idx = size_t(s_slot[r]);
+                if (p.kv_mode == 0u) {
+                    dst4[0] = *(const device uint4*)(v_pool + slot_idx * 512ul + size_t(lane) * 16ul);
+                } else {
+                    float4 va, vb;
+                    q4_load_kv_slot8(v_pool, slot_idx, p.kv_mode, lane, va, vb);
+                    dst4[0] = uint4(as_type<uint2>(bfloat4(va)), as_type<uint2>(bfloat4(vb)));
+                }
+            } else {
+                dst4[0] = uint4(0u);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Phase D: Rescale r0 (0..7) accumulators + NAX O += P @ V
+        const float a0 = (r0 < 8u) ? s_alpha[r0] : 0.0f;
+        cO0[0] *= a0; cO0[1] *= a0; cO0[2] *= a0; cO0[3] *= a0;
+        cO0[8] *= a0; cO0[9] *= a0; cO0[10] *= a0; cO0[11] *= a0;
+        cO1[0] *= a0; cO1[1] *= a0; cO1[2] *= a0; cO1[3] *= a0;
+        cO1[8] *= a0; cO1[9] *= a0; cO1[10] *= a0; cO1[11] *= a0;
+
+        auto sPa = tP.slice<16, 16>(0, 0);
+        auto sV0a = tKV.slice<32, 16>(int(d_sg0), 0);
+        auto sV0b = tKV.slice<32, 16>(int(d_sg1), 0);
+        op_pv.run(sPa, sV0a, cO0);
+        op_pv.run(sPa, sV0b, cO1);
+
+        if (b0 + 4u < s_hi) {
+            auto sPb = tP.slice<16, 16>(16, 0);
+            auto sV1a = tKV.slice<32, 16>(int(d_sg0), 16);
+            auto sV1b = tKV.slice<32, 16>(int(d_sg1), 16);
+            op_pv.run(sPb, sV1a, cO0);
+            op_pv.run(sPb, sV1b, cO1);
+        }
+        if (b0 + 8u < s_hi) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    // Write per-head partial (m, l) and unnormalized FP32 partial O sequentially by `tg_id`
+    if (tid < 8u) {
+        const uint h = kvh * 8u + tid;
+        const float l_val = s_l[tid];
+        const float m_val = (l_val > 0.0f) ? s_m[tid] : -INFINITY;
+        range_ml[(size_t(local_row) * size_t(p.n_heads) + h) * size_t(R) + r_idx] = float2(m_val, l_val);
+    }
+    if (r0 < 8u && s_l[r0] > 0.0f) {
+        device float* op = range_o + (size_t(tg_id) * 8ul + r0) * size_t(D);
+        auto store_part = [&](thread auto& cO, uint d_base) {
+            const uint dn0 = d_base + c_fn;
+            const uint dn1 = dn0 + 16u;
+            *(device float4*)(op + dn0) = float4(cO[0], cO[1], cO[2], cO[3]);
+            *(device float4*)(op + dn1) = float4(cO[8], cO[9], cO[10], cO[11]);
+        };
+        store_part(cO0, d_sg0);
+        store_part(cO1, d_sg1);
+    }
+}
+
+// Combine `R` KV-address-range partial `(O_r, m_r, l_r)` outputs in FP32 + fused `sigmoid(gate)` epilogue -> BF16 `attn_out`.
+// Zero static threadgroup SRAM, zero barriers, NaN-free empty-slice handling (`l_r == 0` skips reading `range_o`).
+// Grid: (n_heads = 16, sub_rows, 1), TG: (32, 1, 1) (each lane owns 8 contiguous dims!)
+kernel void q4_qsa_attn_nax_range_combine(
+    const device float* range_o [[buffer(0)]],        // [n_kv_heads, R, sub_rows, 8, 256] FP32
+    const device float2* range_ml [[buffer(1)]],      // [sub_rows, 16, R] (m, l) FP32
+    const device bfloat* gate_in [[buffer(2)]],       // [M, 16, 256] BF16
+    device bfloat* attn_out [[buffer(3)]],            // [M, 16, 256] BF16
+    constant Q4QsaRangeParams& p [[buffer(4)]],
+    uint2 tg_pos [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    const uint h = tg_pos.x;
+    const uint local_row = tg_pos.y;
+    const uint sub_M = p.sub_rows;
+    const uint R = p.num_ranges;
+    if (h >= p.n_heads || local_row >= sub_M) return;
+    const uint row = p.row_offset + local_row;
+    if (row >= p.n_tokens) return;
+
+    const uint D = p.head_dim; // 256
+    const size_t ml_base = (size_t(local_row) * size_t(p.n_heads) + h) * size_t(R);
+
+    float m_max = -INFINITY;
+    for (uint r = 0u; r < R; ++r) {
+        const float2 ml = range_ml[ml_base + r];
+        if (ml.y > 0.0f) m_max = max(m_max, ml.x);
+    }
+
+    const uint kvh = h >> 3;
+    const uint h_local = h & 7u;
+    const uint d0 = lane * 8u;
+    float l_tot = 0.0f;
+    float4 acc_a = float4(0.0f);
+    float4 acc_b = float4(0.0f);
+    if (m_max > -INFINITY) {
+        for (uint r = 0u; r < R; ++r) {
+            const float2 ml = range_ml[ml_base + r];
+            if (ml.y > 0.0f) {
+                const float w = metal::exp(ml.x - m_max);
+                l_tot += ml.y * w;
+                if (w > 0.0f) {
+                    const size_t slice_tg_id = (size_t(kvh) * size_t(R) + r) * size_t(sub_M) + local_row;
+                    const device float4* op4 = (const device float4*)(range_o + (slice_tg_id * 8ul + h_local) * size_t(D) + d0);
+                    acc_a = fma(op4[0], w, acc_a);
+                    acc_b = fma(op4[1], w, acc_b);
+                }
+            }
+        }
+    }
+
+    const float inv_l = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
+    const float4 oa = acc_a * inv_l;
+    const float4 ob = acc_b * inv_l;
+
+    const size_t out_off = (size_t(row) * size_t(p.n_heads) + h) * size_t(D) + d0;
+    const uint4 gu = *(const device uint4*)(gate_in + out_off);
+    const float4 ga = float4(as_type<bfloat4>(gu.xy));
+    const float4 gb = float4(as_type<bfloat4>(gu.zw));
+    const float4 sa = float4(q4_sigmoid(ga.x), q4_sigmoid(ga.y), q4_sigmoid(ga.z), q4_sigmoid(ga.w));
+    const float4 sb = float4(q4_sigmoid(gb.x), q4_sigmoid(gb.y), q4_sigmoid(gb.z), q4_sigmoid(gb.w));
+    *(device uint4*)(attn_out + out_off) = uint4(
+        as_type<uint2>(bfloat4(oa * sa)),
+        as_type<uint2>(bfloat4(ob * sb)));
 }
 
 // Zero-SRAM, Zero-Barrier Fused 8:1 GQA QSA Attention (`num_splits == 1`, sparse `pos >= 2048` / batched `M > 16` / `bit_locked`):

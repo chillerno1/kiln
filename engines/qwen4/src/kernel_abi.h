@@ -131,15 +131,15 @@ typedef struct Q4QsaPrepParams {
 
 typedef struct Q4QsaIdxParams {
     uint32_t n_tokens;
-    uint32_t n_heads;          // 4
-    uint32_t head_dim;         // 128
-    uint32_t rotary_dim;       // 64
-    uint32_t compress_ratio;   // 4
-    uint32_t block_topk;       // 512
-    uint32_t max_seq_len;      // stride of raw_k / block_k cache per slot
-    float rope_theta;          // 1e7
-    float eps;                 // 1e-6
-    uint32_t _pad0;
+    uint32_t n_heads;            // 4
+    uint32_t head_dim;           // 128
+    uint32_t rotary_dim;         // 64
+    uint32_t compress_ratio;     // 4
+    uint32_t block_topk;         // 512
+    uint32_t max_blocks_per_seq; // stride of block_tables per slot
+    float rope_theta;            // 1e7
+    float eps;                   // 1e-6
+    uint32_t flags;              // bit 0: bit_locked (skip ascending block-ID sort)
     uint32_t _pad1;
     uint32_t _pad2;
 } Q4QsaIdxParams;
@@ -155,9 +155,28 @@ typedef struct Q4QsaAttnParams {
     uint32_t max_sel_blocks;     // 513 (512 topk + 1 partial tail)
     uint32_t token_budget;       // 2048
     float scale;                 // 1 / sqrt(256) = 0.0625
-    uint32_t kv_mode;            // 0=bf16
+    uint32_t kv_mode;            // 0=bf16, 1=q8, 2=q4
     uint32_t flags;              // bit 0: bit_locked
 } Q4QsaAttnParams;
+
+typedef struct Q4QsaRangeParams {
+    uint32_t n_tokens;           // total M in step
+    uint32_t row_offset;         // starting row of current sub-batch wave
+    uint32_t sub_rows;           // query rows in current wave (<= 512)
+    uint32_t num_ranges;         // R (4)
+    uint32_t total_logical_blks; // (max_pos >> 2) + 1
+    uint32_t n_heads;            // 16
+    uint32_t n_kv_heads;         // 2
+    uint32_t head_dim;           // 256
+    uint32_t kv_block_tokens;    // 16
+    uint32_t max_blocks_per_seq;
+    uint32_t max_sel_blocks;     // 513
+    uint32_t kv_mode;            // 0=bf16, 1=q8, 2=q4
+    float scale;                 // 1 / sqrt(256) = 0.0625
+    uint32_t flags;              // bit 0: bit_locked, bit 1: force_dense
+    uint32_t _pad0;
+    uint32_t _pad1;
+} Q4QsaRangeParams;
 
 typedef struct Q4MoeRouteParams {
     uint32_t rows;

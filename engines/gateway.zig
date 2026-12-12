@@ -168,6 +168,11 @@ pub fn serveUnified(
             .exec_mode = .flash,
             .prefill_mode = cfg.qwen4_prefill_mode,
             .force_rebuild_cache = false,
+            .auto_cap_kv_blocks = true,
+            .reserve_dflash2 = (cfg.qwen4_spec == .dflash2),
+            .reserve_mtp_kv = (cfg.qwen4_spec == .mtp),
+            .prefix_cache_entries = cfg.qwen4_prefix_cache,
+            .memory_cap_bytes = if (cfg.memory_cap_mib) |mib| mib << 20 else null,
         });
         errdefer q.eng.deinit();
 

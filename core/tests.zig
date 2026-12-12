@@ -585,3 +585,60 @@ test "Documentation integrity scanner (check-docs) validates links, registry par
     try std.testing.expectEqual(kiln.docs.Rule.unknown_cli_flag, cli_bad.items[0].rule);
     try std.testing.expectEqual(kiln.docs.Rule.unknown_cli_command, cli_bad.items[1].rule);
 }
+
+test "PagedKvScheduler ref-counted CoW sharing, partial-tail unsharing, and zero-leak reclamation" {
+    const alloc = std.testing.allocator;
+    // 256 blocks total; 4 concurrent slots share a 2055-token prefix (129 blocks, P % 16 == 7 != 0)
+    var sched = try kiln.kv.PagedKvScheduler.init(alloc, 8, 256, 16);
+    defer sched.deinit();
+
+    const s0 = try sched.acquireSlot(64);
+    try sched.ensureKvCapacity(s0, 2055);
+    try std.testing.expectEqual(@as(usize, 129), sched.slots[s0].numBlocks());
+    try std.testing.expectEqual(@as(usize, 256 - 129), sched.freeBlocks());
+
+    // Simulate PrefixStateCache retaining all 129 prefix blocks zero-copy
+    const cached_blks = try alloc.dupe(u32, sched.slots[s0].kv_blocks.items);
+    defer alloc.free(cached_blks);
+    for (cached_blks) |b| sched.retainBlock(b);
+    for (cached_blks) |b| try std.testing.expectEqual(@as(u16, 2), sched.blockRefCount(b));
+
+    // Attach the same 129 blocks zero-copy to 3 additional concurrent slots (4 total + cache = refcount 5)
+    var slots: [4]u16 = .{ s0, 0, 0, 0 };
+    for (1..4) |i| {
+        slots[i] = try sched.acquireSlot(64);
+        try sched.attachSharedBlocks(slots[i], cached_blks);
+    }
+    // 0 additional physical blocks consumed for the 3 extra slots!
+    try std.testing.expectEqual(@as(usize, 256 - 129), sched.freeBlocks());
+    for (cached_blks) |b| try std.testing.expectEqual(@as(u16, 5), sched.blockRefCount(b));
+
+    // Partial tail write at pos=2055 (block 128) needs exactly 1 CoW block (0 new blocks)
+    try std.testing.expectEqual(@as(usize, 1), sched.blocksNeededForWrite(slots[0], 2055, 2056));
+    // Aligned write starting at pos=2064 (block 129) needs 1 new block and 0 CoW blocks
+    try std.testing.expectEqual(@as(usize, 1), sched.blocksNeededForWrite(slots[0], 2064, 2065));
+
+    // CoW-unshare tail block 128 on all 4 slots: each gets its own private block while blocks 0..127 stay shared!
+    for (slots) |sid| {
+        const swap = (try sched.cowReplaceBlock(sid, 128)).?;
+        try std.testing.expectEqual(cached_blks[128], swap.old_phys);
+        try std.testing.expect(swap.new_phys != swap.old_phys);
+        try std.testing.expectEqual(@as(u16, 1), sched.blockRefCount(swap.new_phys));
+    }
+    // Blocks 0..127 still have refcount 5; old tail block 128 has refcount 1 (owned only by cache)
+    try std.testing.expectEqual(@as(u16, 5), sched.blockRefCount(cached_blks[0]));
+    try std.testing.expectEqual(@as(u16, 5), sched.blockRefCount(cached_blks[127]));
+    try std.testing.expectEqual(@as(u16, 1), sched.blockRefCount(cached_blks[128]));
+    // Total used blocks = 129 (shared + cached tail) + 4 (CoW tails) = 133 instead of 4 * 129 = 516!
+    try std.testing.expectEqual(@as(usize, 256 - 133), sched.freeBlocks());
+
+    // Release all 4 active slots: cached blocks remain pinned (refcount 1), CoW tails freed immediately
+    for (slots) |sid| sched.releaseSlot(sid);
+    try std.testing.expectEqual(@as(usize, 256 - 129), sched.freeBlocks());
+    for (cached_blks) |b| try std.testing.expectEqual(@as(u16, 1), sched.blockRefCount(b));
+
+    // Evict cache entry -> every single block returns to free pool with refcount == 0
+    for (cached_blks) |b| sched.releaseBlock(b);
+    try std.testing.expectEqual(@as(usize, 256), sched.freeBlocks());
+    for (0..256) |b| try std.testing.expectEqual(@as(u16, 0), sched.blockRefCount(@intCast(b)));
+}

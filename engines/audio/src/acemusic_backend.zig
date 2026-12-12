@@ -4,6 +4,7 @@
 const std = @import("std");
 const api = @import("backend.zig");
 const wav = @import("wav.zig");
+const abi = @import("kernel_abi");
 const common = @import("acemusic/common.zig");
 const lm = @import("acemusic/lm.zig");
 const dit = @import("acemusic/dit.zig");
@@ -34,6 +35,7 @@ const defaults: api.Defaults = .{
 
 const max_text_bytes = 16 << 10;
 const lm_tokens_per_tick: usize = 16;
+const lm_rounds_per_tick: usize = 8;
 
 const Location = struct {
     dir: []const u8,
@@ -319,8 +321,8 @@ const Options = struct {
 
     fn resources(self: Options) api.ResourceEstimate {
         const idle_bytes: u64 = 1 << 20;
-        const lm_weights: u64 = 3950 << 20;
-        const lm_state: u64 = 410 << 20;
+        const lm_weights: u64 = 6850 << 20;
+        const lm_state: u64 = 950 << 20;
         const dit_weights: u64 = 5760 << 20;
         const dit_state: u64 = 268 << 20;
         const dec_weights: u64 = 380 << 20;
@@ -343,7 +345,7 @@ const Options = struct {
         const plan_ticks: u64 = 12;
         const abc_ticks: u64 = if (self.use_abc) 32 else 0;
         const music_ticks: u64 = (frames + lm_tokens_per_tick - 1) / lm_tokens_per_tick;
-        const dec_ticks: u64 = windows;
+        const dec_ticks: u64 = 1;
 
         return .{
             .weight_bytes = idle_bytes,
@@ -368,7 +370,9 @@ const Job = struct {
     plan_meta: lm.PlanMetadata = .{},
     plan_attempt: u32 = 0,
     plan_forced_duration: bool = false,
+    lm_fresh_job: bool = true,
     lm_prefilled: bool = false,
+    lm_anchor: u32 = 0,
     stage_tokens: std.ArrayList(u32) = .empty,
     music_codes: std.ArrayList(u16) = .empty,
     lm_step: u64 = 0,
@@ -390,12 +394,8 @@ const Job = struct {
     win_hist_vels: [3][]f32 = .{ &.{}, &.{}, &.{} },
     win_hist_len: usize = 0,
     full_latents: []f32 = &.{},
-    window_latents: [64][]f32 = @splat(&.{}),
 
     // Decode state
-    dec_win_idx: usize = 0,
-    pending_l: []f32 = &.{},
-    pending_r: []f32 = &.{},
     committed_samples: usize = 0,
     pcm: []f32 = &.{},
 
@@ -410,9 +410,8 @@ const Job = struct {
         total += self.music_codes.capacity * @sizeOf(u16);
         total += (self.win_noise.len + self.win_state.len + self.win_mid_state.len +
             self.win_momentum.len + self.win_vel_cur.len + self.full_latents.len +
-            self.pending_l.len + self.pending_r.len + self.pcm.len) * @sizeOf(f32);
+            self.pcm.len) * @sizeOf(f32);
         for (self.win_hist_vels) |v| total += v.len * @sizeOf(f32);
-        for (self.window_latents) |w| total += w.len * @sizeOf(f32);
         return total;
     }
 
@@ -502,7 +501,15 @@ const Job = struct {
             try full_prefix.appendSlice(alloc, prompt_ids);
             try full_prefix.appendSlice(alloc, self.stage_tokens.items);
 
-            try eng.prefillAndScore(self.ctx.metal, &res.kernels, full_prefix.items, .plan, &self.timings.gpu_ms);
+            const allow_reuse = !self.lm_fresh_job;
+            self.lm_fresh_job = false;
+            self.lm_anchor = try eng.prepareStagePrefix(
+                self.ctx.metal,
+                &res.kernels,
+                full_prefix.items,
+                allow_reuse,
+                &self.timings.gpu_ms,
+            );
             self.lm_prefilled = true;
             self.lm_step = 0;
         }
@@ -511,21 +518,47 @@ const Job = struct {
         const retry_seed = self.timings.seed +% (@as(u64, self.plan_attempt) *% lm.cot_retry_seed_stride);
 
         var closed = false;
-        for (0..lm_tokens_per_tick) |_| {
+        var hit_early_stop = false;
+        var drawn: [abi.AM_ACE_MAX_VERIFY]u32 = undefined;
+        for (0..lm_rounds_per_tick) |_| {
             if (self.stage_tokens.items.len >= sampling.max_tokens) break;
-            const tok = try eng.sampleNext(.plan, sampling, self.stage_tokens.items, retry_seed, self.lm_step);
-            self.lm_step += 1;
-            try self.stage_tokens.append(alloc, tok);
-            if (tok == eng.think_end_id) {
-                closed = true;
-                break;
+            const remaining: u32 = @intCast(sampling.max_tokens - self.stage_tokens.items.len);
+            const old_anchor = self.lm_anchor;
+            const round = try eng.stepRound(
+                self.ctx.metal,
+                &res.kernels,
+                .plan,
+                sampling,
+                old_anchor,
+                self.stage_tokens.items,
+                remaining,
+                retry_seed,
+                self.lm_step,
+                &drawn,
+                &self.timings.gpu_ms,
+            );
+            self.lm_step += @as(u64, round.proposed) + 1;
+
+            var used: usize = 0;
+            for (drawn[0..round.len]) |tok| {
+                try self.stage_tokens.append(alloc, tok);
+                used += 1;
+                if (tok == eng.think_end_id) {
+                    closed = true;
+                    break;
+                }
+                if (eng.isMusicStop(tok)) {
+                    hit_early_stop = true;
+                    break;
+                }
+                if (self.stage_tokens.items.len >= sampling.max_tokens) break;
             }
-            if (eng.isMusicStop(tok)) break;
-            if (self.stage_tokens.items.len >= sampling.max_tokens) break;
-            try eng.stepAndScore(self.ctx.metal, &res.kernels, tok, .plan, &self.timings.gpu_ms);
+            try eng.commitRoundUsage(old_anchor, drawn[0..round.len], used, round.already_committed_anchor);
+            if (used > 0) self.lm_anchor = drawn[used - 1];
+            if (closed or hit_early_stop or self.stage_tokens.items.len >= sampling.max_tokens) break;
         }
 
-        if (!closed and self.stage_tokens.items.len < sampling.max_tokens) return;
+        if (!closed and !hit_early_stop and self.stage_tokens.items.len < sampling.max_tokens) return;
 
         const raw_plan = try eng.tokenizer.decodeAlloc(alloc, self.stage_tokens.items);
         defer alloc.free(raw_plan);
@@ -574,29 +607,57 @@ const Job = struct {
             defer alloc.free(prefix_str);
             const prefix_ids = try eng.tokenizer.encodeAlloc(alloc, prefix_str);
             defer alloc.free(prefix_ids);
-            try eng.prefillAndScore(self.ctx.metal, &res.kernels, prefix_ids, .abc, &self.timings.gpu_ms);
+            self.lm_anchor = try eng.prepareStagePrefix(
+                self.ctx.metal,
+                &res.kernels,
+                prefix_ids,
+                true,
+                &self.timings.gpu_ms,
+            );
             self.lm_prefilled = true;
             self.lm_step = 0;
         }
 
         const sampling = lm.StageSampling.defaults(.abc, self.options.music_limit);
         var saw_close = false;
-        for (0..lm_tokens_per_tick * 2) |_| {
+        var drawn: [abi.AM_ACE_MAX_VERIFY]u32 = undefined;
+        for (0..lm_rounds_per_tick * 2) |_| {
             if (self.stage_tokens.items.len >= sampling.max_tokens) break;
-            const tok = try eng.sampleNext(.abc, sampling, self.stage_tokens.items, self.timings.seed, self.lm_step);
-            self.lm_step += 1;
-            try self.stage_tokens.append(alloc, tok);
+            const remaining: u32 = @intCast(sampling.max_tokens - self.stage_tokens.items.len);
+            const old_anchor = self.lm_anchor;
+            const round = try eng.stepRound(
+                self.ctx.metal,
+                &res.kernels,
+                .abc,
+                sampling,
+                old_anchor,
+                self.stage_tokens.items,
+                remaining,
+                self.timings.seed,
+                self.lm_step,
+                &drawn,
+                &self.timings.gpu_ms,
+            );
+            self.lm_step += @as(u64, round.proposed) + 1;
 
-            // Check tail of decoded text for `</abc>`
-            const tail_slice = self.stage_tokens.items[self.stage_tokens.items.len -| 8 ..];
-            const tail_txt = try eng.tokenizer.decodeAlloc(alloc, tail_slice);
-            defer alloc.free(tail_txt);
-            if (std.mem.indexOf(u8, tail_txt, "</abc>") != null) {
-                saw_close = true;
-                break;
+            var used: usize = 0;
+            for (drawn[0..round.len]) |tok| {
+                try self.stage_tokens.append(alloc, tok);
+                used += 1;
+
+                // Check tail of decoded text for `</abc>`
+                const tail_slice = self.stage_tokens.items[self.stage_tokens.items.len -| 8 ..];
+                const tail_txt = try eng.tokenizer.decodeAlloc(alloc, tail_slice);
+                defer alloc.free(tail_txt);
+                if (std.mem.indexOf(u8, tail_txt, "</abc>") != null) {
+                    saw_close = true;
+                    break;
+                }
+                if (self.stage_tokens.items.len >= sampling.max_tokens) break;
             }
-            if (self.stage_tokens.items.len >= sampling.max_tokens) break;
-            try eng.stepAndScore(self.ctx.metal, &res.kernels, tok, .abc, &self.timings.gpu_ms);
+            try eng.commitRoundUsage(old_anchor, drawn[0..round.len], used, round.already_committed_anchor);
+            if (used > 0) self.lm_anchor = drawn[used - 1];
+            if (saw_close or self.stage_tokens.items.len >= sampling.max_tokens) break;
         }
 
         if (!saw_close and self.stage_tokens.items.len < sampling.max_tokens) return;
@@ -643,7 +704,13 @@ const Job = struct {
 
             const prefix_ids = try eng.tokenizer.encodeAlloc(alloc, music_prefix);
             defer alloc.free(prefix_ids);
-            try eng.prefillAndScore(self.ctx.metal, &res.kernels, prefix_ids, .music, &self.timings.gpu_ms);
+            self.lm_anchor = try eng.prepareStagePrefix(
+                self.ctx.metal,
+                &res.kernels,
+                prefix_ids,
+                true,
+                &self.timings.gpu_ms,
+            );
             self.lm_prefilled = true;
             self.lm_step = 0;
         }
@@ -651,19 +718,41 @@ const Job = struct {
         const sampling = lm.StageSampling.defaults(.music, self.options.music_limit);
         const music_seed = self.timings.seed +% 1;
         var hit_stop = false;
+        var drawn: [abi.AM_ACE_MAX_VERIFY]u32 = undefined;
 
-        for (0..lm_tokens_per_tick) |_| {
+        for (0..lm_rounds_per_tick) |_| {
             if (self.music_codes.items.len >= self.options.music_limit) break;
-            const tok = try eng.sampleNext(.music, sampling, self.stage_tokens.items, music_seed, self.lm_step);
-            self.lm_step += 1;
-            if (eng.isMusicStop(tok)) {
-                hit_stop = true;
-                break;
+            const remaining: u32 = @intCast(self.options.music_limit - self.music_codes.items.len);
+            const old_anchor = self.lm_anchor;
+            const round = try eng.stepRound(
+                self.ctx.metal,
+                &res.kernels,
+                .music,
+                sampling,
+                old_anchor,
+                self.stage_tokens.items,
+                remaining,
+                music_seed,
+                self.lm_step,
+                &drawn,
+                &self.timings.gpu_ms,
+            );
+            self.lm_step += @as(u64, round.proposed) + 1;
+
+            var used: usize = 0;
+            for (drawn[0..round.len]) |tok| {
+                if (eng.isMusicStop(tok)) {
+                    hit_stop = true;
+                    break;
+                }
+                try self.stage_tokens.append(alloc, tok);
+                try self.music_codes.append(alloc, @intCast(tok - eng.music_first));
+                used += 1;
+                if (self.music_codes.items.len >= self.options.music_limit) break;
             }
-            try self.stage_tokens.append(alloc, tok);
-            try self.music_codes.append(alloc, @intCast(tok - eng.music_first));
-            if (self.music_codes.items.len >= self.options.music_limit) break;
-            try eng.stepAndScore(self.ctx.metal, &res.kernels, tok, .music, &self.timings.gpu_ms);
+            try eng.commitRoundUsage(old_anchor, drawn[0..round.len], used, round.already_committed_anchor);
+            if (used > 0) self.lm_anchor = drawn[used - 1];
+            if (hit_stop or self.music_codes.items.len >= self.options.music_limit) break;
         }
 
         if (!hit_stop and self.music_codes.items.len < self.options.music_limit) return;
@@ -674,11 +763,6 @@ const Job = struct {
         const total_frames = self.music_codes.items.len;
         self.win_plan = dit.WindowPlan.build(total_frames, common.default_redo_frames);
         self.full_latents = try alloc.alloc(f32, total_frames * 128);
-        if (self.win_plan.count > 1) {
-            for (0..self.win_plan.count) |w| {
-                self.window_latents[w] = try alloc.alloc(f32, self.win_plan.specs[w].frames() * 128);
-            }
-        }
         const max_mf = common.window_frames;
         self.win_noise = try alloc.alloc(f32, max_mf * 128);
         self.win_state = try alloc.alloc(f32, max_mf * 128);
@@ -848,13 +932,9 @@ const Job = struct {
 
         if (self.dit_step < self.options.steps) return;
 
-        // Window complete: splice locked/redo overlap into `win_out` and update `full_latents`.
+        // Window complete: splice locked/redo overlap into `win_spliced` and update `full_latents`.
         const win_frames = spec.frames();
-        const tmp_win = if (self.win_plan.count > 1)
-            self.window_latents[self.cur_win]
-        else
-            try self.ctx.allocator.alloc(f32, win_frames * 128);
-        defer if (self.win_plan.count == 1) self.ctx.allocator.free(tmp_win);
+        const tmp_win = self.win_mid_state[0 .. win_frames * 128];
 
         dit.Engine.finalizeWindowLatent(spec, self.win_state[0..vec_len], ref_slice, tmp_win);
         for (tmp_win) |v| if (!std.math.isFinite(v)) return error.NonFiniteDitLatent;
@@ -868,88 +948,27 @@ const Job = struct {
 
         const total_pcm_frames = self.music_codes.items.len * common.samples_per_frame;
         self.pcm = try self.ctx.allocator.alloc(f32, 2 * total_pcm_frames);
-        if (self.win_plan.count > 1) {
-            const max_overlap_pcm = common.window_context_frames * common.samples_per_frame;
-            self.pending_l = try self.ctx.allocator.alloc(f32, max_overlap_pcm);
-            self.pending_r = try self.ctx.allocator.alloc(f32, max_overlap_pcm);
-        }
-        self.dec_win_idx = 0;
         self.committed_samples = 0;
         self.stage = .decode;
     }
 
     fn advanceDecode(self: *Job) !void {
-        const alloc = self.ctx.allocator;
         const res = &self.owner.loaded.?;
         const eng = try self.ensureDecoder();
         const total_pcm_frames = self.music_codes.items.len * common.samples_per_frame;
-        const dst_l = self.pcm[0..total_pcm_frames];
-        const dst_r = self.pcm[total_pcm_frames .. 2 * total_pcm_frames];
 
-        if (self.win_plan.count == 1) {
-            const decoded = try eng.decodeLatentAlloc(
-                alloc,
-                self.ctx.metal,
-                &res.kernels,
-                self.full_latents,
-                self.music_codes.items.len,
-                0,
-                &self.timings.gpu_ms,
-            );
-            defer alloc.free(decoded);
-            @memcpy(self.pcm, decoded);
-            self.committed_samples = total_pcm_frames;
-            if (!self.keep_towers) res.releaseDecoder();
-            self.stage = .wav;
-            return;
-        }
-
-        // Multi-window decode + `Timeline` linear crossfade (`timeline.py` lines 89-107).
-        const spec = self.win_plan.specs[self.dec_win_idx];
-        const win_lat = self.window_latents[self.dec_win_idx];
-        const pcm_start = self.committed_samples - spec.start * common.samples_per_frame;
-        const win_pcm = try eng.decodeLatentAlloc(
-            alloc,
+        // Decode the complete DiT-spliced `full_latents` in one continuous chunked pass directly
+        // into `self.pcm` (eliminating 46% redundant multi-window overlap re-decoding & duplicate 80 MB copy).
+        try eng.decodeLatentInto(
             self.ctx.metal,
             &res.kernels,
-            win_lat,
-            spec.frames(),
-            pcm_start,
+            self.full_latents,
+            self.music_codes.items.len,
+            0,
+            self.pcm,
             &self.timings.gpu_ms,
         );
-        defer alloc.free(win_pcm);
-
-        const cont_len = win_pcm.len / 2;
-        const cont_l = win_pcm[0..cont_len];
-        const cont_r = win_pcm[cont_len .. 2 * cont_len];
-
-        const prev_pending: usize = if (self.dec_win_idx == 0) 0 else common.window_context_frames * common.samples_per_frame;
-        const fade = @min(prev_pending, cont_len);
-        if (fade > 0) {
-            const denom: f32 = if (fade > 1) @floatFromInt(fade - 1) else 1.0;
-            for (0..fade) |i| {
-                const w: f32 = if (fade > 1) @as(f32, @floatFromInt(i)) / denom else 1.0;
-                const omw = 1.0 - w;
-                cont_l[i] = omw * self.pending_l[i] + w * cont_l[i];
-                cont_r[i] = omw * self.pending_r[i] + w * cont_r[i];
-            }
-        }
-
-        const stable_end = (if (spec.final) spec.end else (spec.end -| common.window_context_frames)) * common.samples_per_frame;
-        const publish = @min(cont_len, stable_end -| self.committed_samples);
-        @memcpy(dst_l[self.committed_samples .. self.committed_samples + publish], cont_l[0..publish]);
-        @memcpy(dst_r[self.committed_samples .. self.committed_samples + publish], cont_r[0..publish]);
-        self.committed_samples += publish;
-
-        const rem = cont_len - publish;
-        if (rem > 0) {
-            @memcpy(self.pending_l[0..rem], cont_l[publish..cont_len]);
-            @memcpy(self.pending_r[0..rem], cont_r[publish..cont_len]);
-        }
-
-        self.dec_win_idx += 1;
-        if (self.dec_win_idx < self.win_plan.count) return;
-
+        self.committed_samples = total_pcm_frames;
         if (!self.keep_towers) res.releaseDecoder();
         self.stage = .wav;
     }
@@ -1009,17 +1028,9 @@ const Job = struct {
             if (hv.len > 0) alloc.free(hv.*);
             hv.* = &.{};
         }
-        for (&self.window_latents) |*wl| {
-            if (wl.len > 0) alloc.free(wl.*);
-            wl.* = &.{};
-        }
         if (self.full_latents.len > 0) alloc.free(self.full_latents);
-        if (self.pending_l.len > 0) alloc.free(self.pending_l);
-        if (self.pending_r.len > 0) alloc.free(self.pending_r);
         if (self.pcm.len > 0) alloc.free(self.pcm);
         self.full_latents = &.{};
-        self.pending_l = &.{};
-        self.pending_r = &.{};
         self.pcm = &.{};
 
         if (!self.keep_towers) {

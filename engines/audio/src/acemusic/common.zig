@@ -50,6 +50,31 @@ pub const Kernels = struct {
     irfft4096_f32: metal.KernelId,
     istft_ola_f32: metal.KernelId,
 
+    // Hill-climb Metal 4.0 kernels
+    drafter_ctx_kv_bf16: metal.KernelId,
+    drafter_qknorm_rope_bf16: metal.KernelId,
+    sdpa_gqa_split_bf16: metal.KernelId,
+    sdpa_gqa_reduce_bf16: metal.KernelId,
+    flash_attn_nax_bf16: metal.KernelId,
+    gemm_bf16_swiglu_2048: metal.KernelId,
+    gemm_bf16_swiglu_1024: metal.KernelId,
+    bf16_qkv_nax_2048: metal.KernelId,
+    bf16_qkv_z_nax_2048: metal.KernelId,
+    bf16_ab_f32: metal.KernelId,
+    q8_linear_f32: metal.KernelId,
+    q8_linear_bf16: metal.KernelId,
+    q8_split_bf16: metal.KernelId,
+    q8_gate_up_swiglu: metal.KernelId,
+    q8_prepare: metal.KernelId,
+    q8_prefill_bf16: metal.KernelId,
+    q8_prefill_f32: metal.KernelId,
+    tap_copy_bf16: metal.KernelId,
+    gdn_scan_verify_bf16: metal.KernelId,
+    gdn_commit_verify: metal.KernelId,
+    dspark_markov_q8_add: metal.KernelId,
+    topk_stage1: metal.KernelId,
+    topk_stage2: metal.KernelId,
+
     pub fn load(ctx: metal.MetalCtx) !Kernels {
         return .{
             .gemm_bf16_nax = try gemm.Kernel.load(ctx, .am_gemm_bf16_nax),
@@ -82,6 +107,30 @@ pub const Kernels = struct {
             .output_conv7x7_f32 = try ctx.getKernel("am_ace_output_conv7x7_f32"),
             .irfft4096_f32 = try ctx.getKernel("am_ace_irfft4096_f32"),
             .istft_ola_f32 = try ctx.getKernel("am_ace_istft_ola_f32"),
+
+            .drafter_ctx_kv_bf16 = try ctx.getKernel("am_ace_drafter_ctx_kv_bf16"),
+            .drafter_qknorm_rope_bf16 = try ctx.getKernel("am_ace_drafter_qknorm_rope_bf16"),
+            .sdpa_gqa_split_bf16 = try ctx.getKernel("am_ace_sdpa_gqa_split_bf16"),
+            .sdpa_gqa_reduce_bf16 = try ctx.getKernel("am_ace_sdpa_gqa_reduce_bf16"),
+            .flash_attn_nax_bf16 = try ctx.getKernel("am_ace_flash_attn_nax_bf16"),
+            .gemm_bf16_swiglu_2048 = try ctx.getKernel("am_ace_gemm_bf16_swiglu_2048"),
+            .gemm_bf16_swiglu_1024 = try ctx.getKernel("am_ace_gemm_bf16_swiglu_1024"),
+            .bf16_qkv_nax_2048 = try ctx.getKernel("am_ace_bf16_qkv_nax_2048"),
+            .bf16_qkv_z_nax_2048 = try ctx.getKernel("am_ace_bf16_qkv_z_nax_2048"),
+            .bf16_ab_f32 = try ctx.getKernel("am_ace_bf16_ab_f32"),
+            .q8_linear_f32 = try ctx.getKernel("am_ace_q8_linear_f32"),
+            .q8_linear_bf16 = try ctx.getKernel("am_ace_q8_linear_bf16"),
+            .q8_split_bf16 = try ctx.getKernel("am_ace_q8_split_bf16"),
+            .q8_gate_up_swiglu = try ctx.getKernel("am_ace_q8_gate_up_swiglu"),
+            .q8_prepare = try ctx.getKernel("am_q8_prepare"),
+            .q8_prefill_bf16 = try ctx.getKernel("am_q8_prefill_bf16"),
+            .q8_prefill_f32 = try ctx.getKernel("am_gemm_f16_f32_nax"),
+            .tap_copy_bf16 = try ctx.getKernel("am_ace_tap_copy_bf16"),
+            .gdn_scan_verify_bf16 = try ctx.getKernel("am_ace_gdn_scan_verify_bf16"),
+            .gdn_commit_verify = try ctx.getKernel("am_ace_gdn_commit_verify"),
+            .dspark_markov_q8_add = try ctx.getKernel("am_ace_dspark_markov_q8_add"),
+            .topk_stage1 = try ctx.getKernel("am_ace_topk_stage1"),
+            .topk_stage2 = try ctx.getKernel("am_ace_topk_stage2"),
         };
     }
 
@@ -107,6 +156,254 @@ pub const Kernels = struct {
         else
             self.gemm_bf16_nax;
         try gemm.dispatch(ctx, kern, .{ .M = m, .N = n, .K = k, .flags = flags }, a, b, c, bias_buf);
+    }
+
+    pub fn linearQ8(
+        self: *const Kernels,
+        ctx: metal.MetalCtx,
+        m: u32,
+        n: u32,
+        k: u32,
+        a_bf16: metal.BufferSlice,
+        w_quants: metal.BufferSlice,
+        w_scales: metal.BufferSlice,
+        c_out: metal.BufferSlice,
+        f32_out: bool,
+        add_residual: bool,
+        f16_temp: ?metal.BufferSlice,
+    ) void {
+        if (m == 0 or n == 0) return;
+        const flags: u32 = if (add_residual) gemm.residual else 0;
+        if (m >= 32 and (n % 64) == 0) {
+            if (f16_temp) |tmp| {
+                const needed = (@as(usize, n) + m) * k * @sizeOf(f16);
+                if (tmp.byte_len >= needed) {
+                    const gp: gemm.Params = .{ .M = m, .N = n, .K = k, .flags = flags };
+                    a_bf16.setOn(ctx, 0);
+                    w_quants.setOn(ctx, 1);
+                    tmp.setOn(ctx, 2);
+                    w_scales.setOn(ctx, 3);
+                    ctx.setBytes(std.mem.asBytes(&gp), 4);
+                    ctx.dispatchThreadgroups(self.q8_prepare, .{ n + m, 1, 1 }, .{ 128, 1, 1 });
+
+                    const a_f16: metal.BufferSlice = .{
+                        .buf = tmp.buf,
+                        .offset = tmp.offset + @as(usize, n) * k * @sizeOf(f16),
+                        .byte_len = @as(usize, m) * k * @sizeOf(f16),
+                    };
+                    const b_f16: metal.BufferSlice = .{
+                        .buf = tmp.buf,
+                        .offset = tmp.offset,
+                        .byte_len = @as(usize, n) * k * @sizeOf(f16),
+                    };
+                    a_f16.setOn(ctx, 0);
+                    b_f16.setOn(ctx, 1);
+                    c_out.setOn(ctx, 2);
+                    c_out.setOn(ctx, 3);
+                    ctx.setBytes(std.mem.asBytes(&gp), 4);
+                    ctx.dispatchThreadgroups(
+                        if (f32_out) self.q8_prefill_f32 else self.q8_prefill_bf16,
+                        .{ (n + 63) / 64, (m + 63) / 64, 1 },
+                        .{ 128, 1, 1 },
+                    );
+                    return;
+                }
+            }
+        }
+        const qp: abi.AMAceQ8LinearParams = .{
+            .M = m,
+            .N = n,
+            .K = k,
+            .flags = flags,
+            .n0 = n,
+            .n1 = 0,
+        };
+        a_bf16.setOn(ctx, 0);
+        w_quants.setOn(ctx, 1);
+        w_scales.setOn(ctx, 2);
+        c_out.setOn(ctx, 3);
+        ctx.setBytes(std.mem.asBytes(&qp), 4);
+        ctx.dispatchThreadgroups(
+            if (f32_out) self.q8_linear_f32 else self.q8_linear_bf16,
+            .{ (n + 3) / 4, (m + 7) / 8, 1 },
+            .{ 128, 1, 1 },
+        );
+    }
+
+    pub fn splitQ8Bf16(
+        self: *const Kernels,
+        ctx: metal.MetalCtx,
+        m: u32,
+        n_total: u32,
+        n0: u32,
+        n1: u32,
+        k: u32,
+        a_bf16: metal.BufferSlice,
+        w_quants: metal.BufferSlice,
+        w_scales: metal.BufferSlice,
+        out0: metal.BufferSlice,
+        out1: metal.BufferSlice,
+        out2: metal.BufferSlice,
+    ) void {
+        if (m == 0 or n_total == 0) return;
+        const qp: abi.AMAceQ8LinearParams = .{
+            .M = m,
+            .N = n_total,
+            .K = k,
+            .flags = 0,
+            .n0 = n0,
+            .n1 = n1,
+        };
+        a_bf16.setOn(ctx, 0);
+        w_quants.setOn(ctx, 1);
+        w_scales.setOn(ctx, 2);
+        out0.setOn(ctx, 3);
+        out1.setOn(ctx, 4);
+        out2.setOn(ctx, 5);
+        ctx.setBytes(std.mem.asBytes(&qp), 6);
+        ctx.dispatchThreadgroups(self.q8_split_bf16, .{ (n_total + 3) / 4, (m + 7) / 8, 1 }, .{ 128, 1, 1 });
+    }
+
+    pub fn gateUpSwigluQ8(
+        self: *const Kernels,
+        ctx: metal.MetalCtx,
+        m: u32,
+        ff_dim: u32,
+        k: u32,
+        a_bf16: metal.BufferSlice,
+        g_quants: metal.BufferSlice,
+        g_scales: metal.BufferSlice,
+        u_quants: metal.BufferSlice,
+        u_scales: metal.BufferSlice,
+        out_bf16: metal.BufferSlice,
+    ) void {
+        if (m == 0 or ff_dim == 0) return;
+        const qp: abi.AMAceQ8LinearParams = .{
+            .M = m,
+            .N = ff_dim,
+            .K = k,
+            .flags = 0,
+            .n0 = ff_dim,
+            .n1 = 0,
+        };
+        a_bf16.setOn(ctx, 0);
+        g_quants.setOn(ctx, 1);
+        g_scales.setOn(ctx, 2);
+        u_quants.setOn(ctx, 3);
+        u_scales.setOn(ctx, 4);
+        out_bf16.setOn(ctx, 5);
+        ctx.setBytes(std.mem.asBytes(&qp), 6);
+        ctx.dispatchThreadgroups(self.q8_gate_up_swiglu, .{ (ff_dim + 3) / 4, (m + 7) / 8, 1 }, .{ 128, 1, 1 });
+    }
+
+    /// Dispatches GQA-4 Split-KV Flash-Decoding for `n_tokens <= 8` or Metal 4.0 NAX FlashAttention-2 for `n_tokens > 8`.
+    pub fn sdpaGqa(
+        self: *const Kernels,
+        ctx: metal.MetalCtx,
+        q_in: metal.BufferSlice,
+        k_cache: metal.BufferSlice,
+        v_cache: metal.BufferSlice,
+        gate_in: metal.BufferSlice,
+        attn_out: metal.BufferSlice,
+        split_acc: metal.BufferSlice,
+        split_ml: metal.BufferSlice,
+        n_tokens: u32,
+        kv_len: u32,
+        pos_offset: u32,
+        n_heads: u32,
+        n_kv_heads: u32,
+        head_dim: u32,
+        causal: bool,
+        has_gate: bool,
+    ) void {
+        if (n_tokens == 0) return;
+        const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim)));
+
+        if (n_tokens > 8 and head_dim == 256) {
+            const p: abi.AMAceSdpaSplitParams = .{
+                .n_tokens = n_tokens,
+                .kv_len = kv_len,
+                .pos_offset = pos_offset,
+                .n_heads = n_heads,
+                .n_kv_heads = n_kv_heads,
+                .head_dim = head_dim,
+                .causal = @intFromBool(causal),
+                .has_gate = @intFromBool(has_gate),
+                .num_splits = 1,
+                .split_kv = kv_len,
+                .scale = scale,
+                .pad0 = 0,
+            };
+            q_in.setOn(ctx, 0);
+            k_cache.setOn(ctx, 1);
+            v_cache.setOn(ctx, 2);
+            gate_in.setOn(ctx, 3);
+            attn_out.setOn(ctx, 4);
+            ctx.setBytes(std.mem.asBytes(&p), 5);
+            ctx.dispatchThreadgroups(self.flash_attn_nax_bf16, .{ (n_tokens + 31) / 32, n_heads, 1 }, .{ 64, 1, 1 });
+            return;
+        }
+
+        if (n_heads == 8 and n_kv_heads == 2 and head_dim == 256) {
+            const max_splits: u32 = abi.AM_ACE_MAX_SPLITS;
+            const target_split_kv: u32 = 128;
+            const raw_splits: u32 = if (kv_len <= target_split_kv) 1 else (kv_len + target_split_kv - 1) / target_split_kv;
+            const num_splits: u32 = @min(raw_splits, max_splits);
+            const split_kv: u32 = if (num_splits <= 1) @max(kv_len, 1) else (kv_len + num_splits - 1) / num_splits;
+
+            const p: abi.AMAceSdpaSplitParams = .{
+                .n_tokens = n_tokens,
+                .kv_len = kv_len,
+                .pos_offset = pos_offset,
+                .n_heads = n_heads,
+                .n_kv_heads = n_kv_heads,
+                .head_dim = head_dim,
+                .causal = @intFromBool(causal),
+                .has_gate = @intFromBool(has_gate),
+                .num_splits = num_splits,
+                .split_kv = split_kv,
+                .scale = scale,
+                .pad0 = 0,
+            };
+            q_in.setOn(ctx, 0);
+            k_cache.setOn(ctx, 1);
+            v_cache.setOn(ctx, 2);
+            gate_in.setOn(ctx, 3);
+            attn_out.setOn(ctx, 4);
+            split_acc.setOn(ctx, 5);
+            split_ml.setOn(ctx, 6);
+            ctx.setBytes(std.mem.asBytes(&p), 7);
+            ctx.dispatchThreadgroups(self.sdpa_gqa_split_bf16, .{ n_kv_heads, n_tokens, num_splits }, .{ 128, 1, 1 });
+
+            if (num_splits > 1) {
+                split_acc.setOn(ctx, 0);
+                split_ml.setOn(ctx, 1);
+                gate_in.setOn(ctx, 2);
+                attn_out.setOn(ctx, 3);
+                ctx.setBytes(std.mem.asBytes(&p), 4);
+                ctx.dispatchThreadgroups(self.sdpa_gqa_reduce_bf16, .{ n_heads, n_tokens, 1 }, .{ 32, 1, 1 });
+            }
+            return;
+        }
+
+        // Fallback for synthetic test shapes
+        q_in.setOn(ctx, 0);
+        k_cache.setOn(ctx, 1);
+        v_cache.setOn(ctx, 2);
+        gate_in.setOn(ctx, 3);
+        attn_out.setOn(ctx, 4);
+        const sp: abi.AMAceSdpaParams = .{
+            .n_tokens = n_tokens,
+            .kv_len = kv_len,
+            .pos_offset = pos_offset,
+            .n_heads = n_heads,
+            .n_kv_heads = n_kv_heads,
+            .head_dim = head_dim,
+            .causal = @intFromBool(causal),
+            .scale = scale,
+        };
+        ctx.setBytes(std.mem.asBytes(&sp), 5);
+        ctx.dispatchThreadgroups(self.sdpa_gated_bf16, .{ n_heads, n_tokens, 1 }, .{ 128, 1, 1 });
     }
 };
 

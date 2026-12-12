@@ -6,6 +6,7 @@ const gemm = @import("../gemm.zig");
 const st = @import("../safetensors.zig");
 const abi = @import("kernel_abi");
 const common = @import("common.zig");
+const q8 = @import("q8.zig");
 const tok_mod = @import("tokenizer.zig");
 const lm = @import("lm.zig");
 const dit = @import("dit.zig");
@@ -548,6 +549,205 @@ test "Live Metal 4.0 GPU: ACE-Music RMSNorm, orthoinj loop boundary, stateful/re
             }
         }
     }
+
+    // 5. Hill-Climb Kernels: GQA-4 Split-KV Flash-Decoding (`M <= 8`), NAX FlashAttention-2 (`M > 8`),
+    //    Q8_0 Multi-Row Linear/SwiGLU, and 2-Stage GPU Penalized Top-K Parity
+    {
+        const n_heads: u32 = 8;
+        const n_kv: u32 = 2;
+        const D: u32 = 256;
+
+        // 5a. Split-KV GQA-4 (`n_tokens = 5, kv_len = 517, pos_offset = 512, causal = 1, has_gate = 1`)
+        {
+            const n_tok: u32 = 5;
+            const kv_len: u32 = 517;
+            const pos_off: u32 = 512;
+            var q_buf = try ctx.allocShared(n_tok * n_heads * D * @sizeOf(u16));
+            defer q_buf.deinit();
+            var k_buf = try ctx.allocShared(kv_len * n_kv * D * @sizeOf(u16));
+            defer k_buf.deinit();
+            var v_buf = try ctx.allocShared(kv_len * n_kv * D * @sizeOf(u16));
+            defer v_buf.deinit();
+            var g_buf = try ctx.allocShared(n_tok * n_heads * D * @sizeOf(u16));
+            defer g_buf.deinit();
+            var out_ref = try ctx.allocShared(n_tok * n_heads * D * @sizeOf(u16));
+            defer out_ref.deinit();
+            var out_split = try ctx.allocShared(n_tok * n_heads * D * @sizeOf(u16));
+            defer out_split.deinit();
+            var split_acc = try ctx.allocShared(8 * 8 * abi.AM_ACE_MAX_SPLITS * D * @sizeOf(f32));
+            defer split_acc.deinit();
+            var split_ml = try ctx.allocShared(8 * 8 * abi.AM_ACE_MAX_SPLITS * 2 * @sizeOf(f32));
+            defer split_ml.deinit();
+
+            for (q_buf.asSlice(u16), 0..) |*x, i| x.* = gemm.bf16Bits(@sin(@as(f32, @floatFromInt(i)) * 0.037) * 0.6);
+            for (k_buf.asSlice(u16), 0..) |*x, i| x.* = gemm.bf16Bits(@cos(@as(f32, @floatFromInt(i)) * 0.023) * 0.6);
+            for (v_buf.asSlice(u16), 0..) |*x, i| x.* = gemm.bf16Bits(@sin(@as(f32, @floatFromInt(i)) * 0.019) * 0.5);
+            for (g_buf.asSlice(u16), 0..) |*x, i| x.* = gemm.bf16Bits(@cos(@as(f32, @floatFromInt(i)) * 0.041) * 0.8);
+
+            try ctx.begin(false);
+            errdefer ctx.discard();
+            metal.BufferSlice.whole(&q_buf).setOn(ctx, 0);
+            metal.BufferSlice.whole(&k_buf).setOn(ctx, 1);
+            metal.BufferSlice.whole(&v_buf).setOn(ctx, 2);
+            metal.BufferSlice.whole(&g_buf).setOn(ctx, 3);
+            metal.BufferSlice.whole(&out_ref).setOn(ctx, 4);
+            const sp_ref: abi.AMAceSdpaParams = .{
+                .n_tokens = n_tok,
+                .kv_len = kv_len,
+                .pos_offset = pos_off,
+                .n_heads = n_heads,
+                .n_kv_heads = n_kv,
+                .head_dim = D,
+                .causal = 1,
+                .scale = 1.0 / @sqrt(@as(f32, D)),
+            };
+            ctx.setBytes(std.mem.asBytes(&sp_ref), 5);
+            ctx.dispatchThreadgroups(kernels.sdpa_gated_bf16, .{ n_heads, n_tok, 1 }, .{ 128, 1, 1 });
+
+            kernels.sdpaGqa(
+                ctx,
+                metal.BufferSlice.whole(&q_buf),
+                metal.BufferSlice.whole(&k_buf),
+                metal.BufferSlice.whole(&v_buf),
+                metal.BufferSlice.whole(&g_buf),
+                metal.BufferSlice.whole(&out_split),
+                metal.BufferSlice.whole(&split_acc),
+                metal.BufferSlice.whole(&split_ml),
+                n_tok,
+                kv_len,
+                pos_off,
+                n_heads,
+                n_kv,
+                D,
+                true,
+                true,
+            );
+            _ = try ctx.commitWait();
+
+            var max_err: f32 = 0;
+            for (out_ref.asSlice(u16), out_split.asSlice(u16)) |a, b| {
+                max_err = @max(max_err, @abs(gemm.bf16Float(a) - gemm.bf16Float(b)));
+            }
+            std.debug.print("  ace split_kv_gqa4 max_err={e:.4}\n", .{max_err});
+            try testing.expect(max_err < 1.5e-2);
+        }
+
+        // 5b. NAX FlashAttention-2 (`n_tokens = 37`, ragged tail, both `causal = 0` & `causal = 1`)
+        inline for ([_]bool{ false, true }) |is_causal| {
+            const n_tok: u32 = 37;
+            const pos_off: u32 = if (is_causal) 16 else 0;
+            const kv_len: u32 = pos_off + n_tok;
+            var q_buf = try ctx.allocShared(n_tok * n_heads * D * @sizeOf(u16));
+            defer q_buf.deinit();
+            var k_buf = try ctx.allocShared(kv_len * n_kv * D * @sizeOf(u16));
+            defer k_buf.deinit();
+            var v_buf = try ctx.allocShared(kv_len * n_kv * D * @sizeOf(u16));
+            defer v_buf.deinit();
+            var g_buf = try ctx.allocShared(n_tok * n_heads * D * @sizeOf(u16));
+            defer g_buf.deinit();
+            var out_ref = try ctx.allocShared(n_tok * n_heads * D * @sizeOf(u16));
+            defer out_ref.deinit();
+            var out_fa = try ctx.allocShared(n_tok * n_heads * D * @sizeOf(u16));
+            defer out_fa.deinit();
+            var dummy = try ctx.allocShared(256);
+            defer dummy.deinit();
+
+            for (q_buf.asSlice(u16), 0..) |*x, i| x.* = gemm.bf16Bits(@sin(@as(f32, @floatFromInt(i)) * 0.029) * 0.5);
+            for (k_buf.asSlice(u16), 0..) |*x, i| x.* = gemm.bf16Bits(@cos(@as(f32, @floatFromInt(i)) * 0.017) * 0.5);
+            for (v_buf.asSlice(u16), 0..) |*x, i| x.* = gemm.bf16Bits(@sin(@as(f32, @floatFromInt(i)) * 0.013) * 0.5);
+            for (g_buf.asSlice(u16), 0..) |*x, i| x.* = gemm.bf16Bits(@cos(@as(f32, @floatFromInt(i)) * 0.031) * 0.7);
+
+            try ctx.begin(false);
+            errdefer ctx.discard();
+            metal.BufferSlice.whole(&q_buf).setOn(ctx, 0);
+            metal.BufferSlice.whole(&k_buf).setOn(ctx, 1);
+            metal.BufferSlice.whole(&v_buf).setOn(ctx, 2);
+            metal.BufferSlice.whole(&g_buf).setOn(ctx, 3);
+            metal.BufferSlice.whole(&out_ref).setOn(ctx, 4);
+            const sp_ref: abi.AMAceSdpaParams = .{
+                .n_tokens = n_tok,
+                .kv_len = kv_len,
+                .pos_offset = pos_off,
+                .n_heads = n_heads,
+                .n_kv_heads = n_kv,
+                .head_dim = D,
+                .causal = @intFromBool(is_causal),
+                .scale = 1.0 / @sqrt(@as(f32, D)),
+            };
+            ctx.setBytes(std.mem.asBytes(&sp_ref), 5);
+            ctx.dispatchThreadgroups(kernels.sdpa_gated_bf16, .{ n_heads, n_tok, 1 }, .{ 128, 1, 1 });
+
+            kernels.sdpaGqa(
+                ctx,
+                metal.BufferSlice.whole(&q_buf),
+                metal.BufferSlice.whole(&k_buf),
+                metal.BufferSlice.whole(&v_buf),
+                metal.BufferSlice.whole(&g_buf),
+                metal.BufferSlice.whole(&out_fa),
+                metal.BufferSlice.whole(&dummy),
+                metal.BufferSlice.whole(&dummy),
+                n_tok,
+                kv_len,
+                pos_off,
+                n_heads,
+                n_kv,
+                D,
+                is_causal,
+                true,
+            );
+            _ = try ctx.commitWait();
+
+            var max_err: f32 = 0;
+            for (out_ref.asSlice(u16), out_fa.asSlice(u16)) |a, b| {
+                max_err = @max(max_err, @abs(gemm.bf16Float(a) - gemm.bf16Float(b)));
+            }
+            std.debug.print("  ace flash_attn_nax causal={any} max_err={e:.4}\n", .{ is_causal, max_err });
+            try testing.expect(max_err < 2e-2);
+        }
+
+        // 5c. Q8_0 Multi-Row (`M = 7, N = 128, K = 2048`) vs BF16 GEMM (`cosine > 0.9999`)
+        {
+            const M: u32 = 7;
+            const N: u32 = 128;
+            const K: u32 = 2048;
+            var a_buf = try ctx.allocShared(M * K * @sizeOf(u16));
+            defer a_buf.deinit();
+            var b_bf16 = try ctx.allocShared(N * K * @sizeOf(u16));
+            defer b_bf16.deinit();
+            var c_ref = try ctx.allocShared(M * N * @sizeOf(f32));
+            defer c_ref.deinit();
+            var c_q8 = try ctx.allocShared(M * N * @sizeOf(f32));
+            defer c_q8.deinit();
+
+            for (a_buf.asSlice(u16), 0..) |*x, i| x.* = gemm.bf16Bits(@sin(@as(f32, @floatFromInt(i)) * 0.011) * 0.7);
+            for (b_bf16.asSlice(u16), 0..) |*x, i| x.* = gemm.bf16Bits(@cos(@as(f32, @floatFromInt(i)) * 0.017) * 0.4);
+
+            var qb: common.ArenaBuilder = .{};
+            const qmat = q8.Q8Matrix.reserve(&qb, N, K);
+            var qbuf = try qb.allocUninitialized(ctx);
+            defer qbuf.deinit();
+            q8.packSpan(&qbuf, qmat, &b_bf16, .{ .offset = 0, .byte_len = b_bf16.len() });
+            const qs = qmat.slices(&qbuf);
+
+            try ctx.begin(false);
+            errdefer ctx.discard();
+            try kernels.linearBf16(ctx, M, N, K, metal.BufferSlice.whole(&a_buf), metal.BufferSlice.whole(&b_bf16), metal.BufferSlice.whole(&c_ref), null, true, false);
+            kernels.linearQ8(ctx, M, N, K, metal.BufferSlice.whole(&a_buf), qs.quants, qs.scales, metal.BufferSlice.whole(&c_q8), true, false, null);
+            _ = try ctx.commitWait();
+
+            var dot_ab: f64 = 0;
+            var sq_a: f64 = 0;
+            var sq_b: f64 = 0;
+            for (c_ref.asSlice(f32), c_q8.asSlice(f32)) |rv, qv| {
+                dot_ab += @as(f64, rv) * qv;
+                sq_a += @as(f64, rv) * rv;
+                sq_b += @as(f64, qv) * qv;
+            }
+            const cos = dot_ab / (@sqrt(sq_a) * @sqrt(sq_b));
+            std.debug.print("  ace q8_linear M=7 cosine={d:.7}\n", .{cos});
+            try testing.expect(cos > 0.9999);
+        }
+    }
 }
 
 test "Live Metal 4.0 GPU: NAX 2-D Conv, Transposed-Conv Phase Scatter, and 4096-pt Hann iSTFT (>110 dB SNR)" {
@@ -978,12 +1178,19 @@ test "Live Checkpoint (KILN_ACEMUSIC_DIR): real Qwen3.5 BPE tokenizer, 691 MB NA
                     for (0..inspected.frames()) |f| {
                         peak = @max(peak, @max(@abs(inspected.sample(f, 0)), @abs(inspected.sample(f, 1))));
                     }
-                    std.debug.print("  ace real E2E song: {d} frames ({d:.2}s) in {d:.0} ms ({d:.2}x RT), peak={d:.4}\n", .{
+                    const lm_eng = be.loaded.?.lm_engine;
+                    const acc_pct: f64 = if (lm_eng != null and lm_eng.?.spec_proposed > 0)
+                        100.0 * @as(f64, @floatFromInt(lm_eng.?.spec_accepted)) / @as(f64, @floatFromInt(lm_eng.?.spec_proposed))
+                    else
+                        0.0;
+                    std.debug.print("  ace real E2E song: {d} frames ({d:.2}s) in {d:.0} ms ({d:.2}x RT), peak={d:.4}, DSpark={any} (acc={d:.1}%)\n", .{
                         inspected.frames(),
                         @as(f64, @floatFromInt(inspected.frames())) / 48000.0,
                         art.timings.wall_ms,
                         art.timings.realtime_x,
                         peak,
+                        if (lm_eng) |e| (e.drafter != null) else false,
+                        acc_pct,
                     });
                     try testing.expect(peak > 1e-3);
                     break;

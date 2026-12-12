@@ -10,6 +10,7 @@ const gemm = @import("../gemm.zig");
 const st = @import("../safetensors.zig");
 const abi = @import("kernel_abi");
 const common = @import("common.zig");
+const q8 = @import("q8.zig");
 
 const Span = common.ArenaBuilder.Span;
 
@@ -405,15 +406,143 @@ pub const TowerPlan = struct {
     }
 };
 
+pub const Q8LayerWeights = struct {
+    is_full_attn: bool,
+    gate_q8: q8.Q8Matrix,
+    up_q8: q8.Q8Matrix,
+    down_q8: q8.Q8Matrix,
+    mixer: union {
+        attn: struct {
+            qkv_q8: q8.Q8Matrix, // [qProjDim + 2 * kvDim, d_model]
+            o_q8: q8.Q8Matrix, // [d_model, attnDim]
+        },
+        gdn: struct {
+            qkv_z_q8: q8.Q8Matrix, // [gdnQkvDim + gdnValDim, d_model]
+            out_q8: q8.Q8Matrix, // [d_model, gdnValDim]
+        },
+    },
+};
+
+pub const Q8TowerWeights = struct {
+    buf: metal.MetalBuf,
+    layers: [24]Q8LayerWeights,
+    loop_proj_q8: ?q8.Q8Matrix = null,
+    lm_head_q8: ?q8.Q8Matrix = null,
+    f16_temp: Span,
+
+    pub fn packFromPlan(
+        ctx: metal.MetalCtx,
+        plan: *const TowerPlan,
+        weights_buf: *metal.MetalBuf,
+        loop_buf: ?*metal.MetalBuf,
+        max_prefill_rows: u32,
+    ) !Q8TowerWeights {
+        const cfg = plan.cfg;
+        var b: common.ArenaBuilder = .{};
+        var out: Q8TowerWeights = undefined;
+        out.loop_proj_q8 = null;
+        out.lm_head_q8 = null;
+
+        for (0..cfg.num_layers) |i| {
+            const lw = plan.layers[i];
+            var ql: Q8LayerWeights = undefined;
+            ql.is_full_attn = lw.is_full_attn;
+            ql.gate_q8 = q8.Q8Matrix.reserve(&b, cfg.ff_dim, cfg.d_model);
+            ql.up_q8 = q8.Q8Matrix.reserve(&b, cfg.ff_dim, cfg.d_model);
+            ql.down_q8 = q8.Q8Matrix.reserve(&b, cfg.d_model, cfg.ff_dim);
+            if (lw.is_full_attn) {
+                ql.mixer = .{ .attn = .{
+                    .qkv_q8 = q8.Q8Matrix.reserve(&b, cfg.qProjDim() + 2 * cfg.kvDim(), cfg.d_model),
+                    .o_q8 = q8.Q8Matrix.reserve(&b, cfg.d_model, cfg.attnDim()),
+                } };
+            } else {
+                ql.mixer = .{ .gdn = .{
+                    .qkv_z_q8 = q8.Q8Matrix.reserve(&b, cfg.gdnQkvDim() + cfg.gdnValDim(), cfg.d_model),
+                    .out_q8 = q8.Q8Matrix.reserve(&b, cfg.d_model, cfg.gdnValDim()),
+                } };
+            }
+            out.layers[i] = ql;
+        }
+
+        if (plan.loop != null) {
+            out.loop_proj_q8 = q8.Q8Matrix.reserve(&b, cfg.d_model, cfg.d_model);
+        }
+        if (plan.embed_tokens != null and cfg.vocab_size > 0) {
+            out.lm_head_q8 = q8.Q8Matrix.reserve(&b, cfg.vocab_size, cfg.d_model);
+        }
+
+        // Shared FP16 decompression workspace for 76 TFLOP/s NAX prefill (`M >= 32`):
+        // sized for max(down_proj [2048, 6144], drafter.fc [2048, 10240]).
+        const max_temp_f16 = (@as(usize, 2048) + max_prefill_rows) * 10240;
+        out.f16_temp = b.reserveTyped(f16, max_temp_f16);
+
+        out.buf = try b.allocUninitialized(ctx);
+        errdefer out.buf.deinit();
+
+        for (0..cfg.num_layers) |i| {
+            const lw = plan.layers[i];
+            const ql = out.layers[i];
+            q8.packSpan(&out.buf, ql.gate_q8, weights_buf, lw.gate_proj);
+            q8.packSpan(&out.buf, ql.up_q8, weights_buf, lw.up_proj);
+            q8.packSpan(&out.buf, ql.down_q8, weights_buf, lw.down_proj);
+            if (lw.is_full_attn) {
+                const a = lw.mixer.attn;
+                q8.packConcatSpans(
+                    3,
+                    &out.buf,
+                    ql.mixer.attn.qkv_q8,
+                    weights_buf,
+                    .{ a.q_proj, a.k_proj, a.v_proj },
+                    .{ cfg.qProjDim(), cfg.kvDim(), cfg.kvDim() },
+                );
+                q8.packSpan(&out.buf, ql.mixer.attn.o_q8, weights_buf, a.o_proj);
+            } else {
+                const g = lw.mixer.gdn;
+                q8.packConcatSpans(
+                    2,
+                    &out.buf,
+                    ql.mixer.gdn.qkv_z_q8,
+                    weights_buf,
+                    .{ g.in_proj_qkv, g.in_proj_z },
+                    .{ cfg.gdnQkvDim(), cfg.gdnValDim() },
+                );
+                q8.packSpan(&out.buf, ql.mixer.gdn.out_q8, weights_buf, g.out_proj);
+            }
+        }
+
+        if (plan.loop) |lp| {
+            if (loop_buf) |lb| {
+                q8.packSpan(&out.buf, out.loop_proj_q8.?, lb, lp.projection);
+            }
+        }
+        if (plan.embed_tokens) |emb| {
+            if (out.lm_head_q8) |hm| {
+                q8.packSpan(&out.buf, hm, weights_buf, emb);
+            }
+        }
+
+        return out;
+    }
+
+    pub fn deinit(self: *Q8TowerWeights) void {
+        self.buf.deinit();
+        self.* = undefined;
+    }
+};
+
 /// Persistent KV & GDN state across logical layer visits for incremental LM generation.
 pub const VisitCache = struct {
     pub const max_visits = 40; // supports depth 1 (24), 2 (32), 3 (40)
+    pub const max_gdn_visits = 32;
 
     max_ctx: u32,
     num_visits: usize,
+    num_gdn_visits: u32 = 0,
     pos: u32 = 0,
     buf: metal.MetalBuf,
     is_full_attn: [max_visits]bool = @splat(false),
+    gdn_index_of_visit: [max_visits]u32 = @splat(0),
+    gdn_byte_offs: [max_gdn_visits][2]u32 = @splat(.{ 0, 0 }),
     conv_state: [max_visits]Span = undefined, // [3, 6144] BF16 for GDN visits
     rec_state: [max_visits]Span = undefined, // [16, 128, 128] FP32 for GDN visits
     k_cache: [max_visits]Span = undefined, // [max_ctx, 512] BF16 for FullAttn visits
@@ -459,6 +588,13 @@ pub const VisitCache = struct {
         } else {
             self.conv_state[visit] = builder.reserveTyped(u16, 3 * @as(usize, cfg.gdnQkvDim()));
             self.rec_state[visit] = builder.reserveTyped(f32, @as(usize, cfg.n_v) * cfg.dv * cfg.dk);
+            const gdn_idx = self.num_gdn_visits;
+            self.gdn_index_of_visit[visit] = gdn_idx;
+            self.gdn_byte_offs[gdn_idx] = .{
+                @intCast(self.conv_state[visit].offset),
+                @intCast(self.rec_state[visit].offset),
+            };
+            self.num_gdn_visits += 1;
         }
     }
 
@@ -503,6 +639,8 @@ pub const TowerScratch = struct {
     gate_bf16: Span, // [max_rows, max_ff_dim] BF16
     up_bf16: Span, // [max_rows, max_ff_dim] BF16
     ff_bf16: Span, // [max_rows, max_ff_dim] BF16
+    split_acc: Span, // [8, 8, AM_ACE_MAX_SPLITS, 256] FP32 (for Split-KV GQA-4 when n <= 8)
+    split_ml: Span, // [8, 8, AM_ACE_MAX_SPLITS, 2] FP32
 
     pub fn init(ctx: metal.MetalCtx, max_rows: u32, max_d_model: u32, max_ff_dim: u32) !TowerScratch {
         var b: common.ArenaBuilder = .{};
@@ -530,6 +668,8 @@ pub const TowerScratch = struct {
         s.gate_bf16 = b.reserveTyped(u16, r * max_ff_dim);
         s.up_bf16 = b.reserveTyped(u16, r * max_ff_dim);
         s.ff_bf16 = b.reserveTyped(u16, r * max_ff_dim);
+        s.split_acc = b.reserveTyped(f32, 8 * 8 * abi.AM_ACE_MAX_SPLITS * 256);
+        s.split_ml = b.reserveTyped(f32, 8 * 8 * abi.AM_ACE_MAX_SPLITS * 2);
         s.buf = try b.alloc(ctx);
         return s;
     }
@@ -547,7 +687,41 @@ pub const ForwardArgs = struct {
     embed_ids: bool = true, // if true, gathers `scratch.ids[0..n_tokens]` into `scratch.x_f32`; else uses pre-filled `scratch.x_f32`
     cache: ?*VisitCache = null,
     loop_buf: ?*metal.MetalBuf = null,
+    q8_weights: ?*Q8TowerWeights = null,
+    tap_visits: ?[abi.AM_ACE_NUM_TAPS]u32 = null,
+    taps_out: ?metal.BufferSlice = null,
+    verify_mode: bool = false,
+    rec_hist: ?metal.BufferSlice = null,
+    qkv_hist: ?metal.BufferSlice = null,
 };
+
+fn maybeCaptureTap(
+    ctx: metal.MetalCtx,
+    kernels: *const common.Kernels,
+    scratch: *TowerScratch,
+    n_tokens: u32,
+    d_model: u32,
+    visit_idx: usize,
+    args: ForwardArgs,
+) void {
+    const taps = args.tap_visits orelse return;
+    const dst = args.taps_out orelse return;
+    for (taps, 0..) |tv, slot| {
+        if (tv == visit_idx) {
+            scratch.x_f32.slice(&scratch.buf).setOn(ctx, 0);
+            dst.setOn(ctx, 1);
+            const tp: abi.AMAceTapCopyParams = .{
+                .n_tokens = n_tokens,
+                .d_model = d_model,
+                .tap_slot = @intCast(slot),
+                .num_taps = abi.AM_ACE_NUM_TAPS,
+            };
+            ctx.setBytes(std.mem.asBytes(&tp), 2);
+            const total = n_tokens * d_model;
+            ctx.dispatchThreadgroups(kernels.tap_copy_bf16, .{ (total + 255) / 256, 1, 1 }, .{ 256, 1, 1 });
+        }
+    }
+}
 
 /// Encodes an entire tower forward pass into the caller's active `MetalCtx` command buffer.
 /// Final normalized BF16 output `[n_tokens, cfg.d_model]` is written to `scratch.norm_bf16`.
@@ -590,7 +764,8 @@ pub fn encodeForward(
         const cache = args.cache orelse return error.LoopedTowerRequiresVisitCache;
         var visit: usize = 0;
         for (0..8) |p| {
-            try encodeLayer(ctx, kernels, weights_buf, plan, p, scratch, n, valid_len, args.audio_start, pos_offset, cache, visit);
+            try encodeLayer(ctx, kernels, weights_buf, plan, p, scratch, n, valid_len, args.audio_start, pos_offset, cache, visit, args);
+            maybeCaptureTap(ctx, kernels, scratch, n, cfg.d_model, visit, args);
             visit += 1;
         }
         for (0..lw.depth) |pass| {
@@ -602,18 +777,39 @@ pub fn encodeForward(
                 ctx.setBytes(std.mem.asBytes(&cp), 2);
                 ctx.dispatchThreadgroups(kernels.f32_to_bf16, .{ (cp.count + 255) / 256, 1, 1 }, .{ 256, 1, 1 });
 
-                try kernels.linearBf16(
-                    ctx,
-                    n,
-                    cfg.d_model,
-                    cfg.d_model,
-                    scratch.norm_bf16.slice(&scratch.buf),
-                    lw.projection.slice(loop_buf),
-                    scratch.loop_proj.slice(&scratch.buf),
-                    null,
-                    false,
-                    false,
-                );
+                if (args.q8_weights) |qw| {
+                    if (qw.loop_proj_q8) |lp_q8| {
+                        const s = lp_q8.slices(&qw.buf);
+                        kernels.linearQ8(
+                            ctx,
+                            n,
+                            cfg.d_model,
+                            cfg.d_model,
+                            scratch.norm_bf16.slice(&scratch.buf),
+                            s.quants,
+                            s.scales,
+                            scratch.loop_proj.slice(&scratch.buf),
+                            false,
+                            false,
+                            qw.f16_temp.slice(&qw.buf),
+                        );
+                    } else {
+                        try kernels.linearBf16(ctx, n, cfg.d_model, cfg.d_model, scratch.norm_bf16.slice(&scratch.buf), lw.projection.slice(loop_buf), scratch.loop_proj.slice(&scratch.buf), null, false, false);
+                    }
+                } else {
+                    try kernels.linearBf16(
+                        ctx,
+                        n,
+                        cfg.d_model,
+                        cfg.d_model,
+                        scratch.norm_bf16.slice(&scratch.buf),
+                        lw.projection.slice(loop_buf),
+                        scratch.loop_proj.slice(&scratch.buf),
+                        null,
+                        false,
+                        false,
+                    );
+                }
             }
 
             scratch.x_f32.slice(&scratch.buf).setOn(ctx, 0);
@@ -634,25 +830,30 @@ pub fn encodeForward(
             ctx.dispatchThreadgroups(kernels.loop_boundary_f32, .{ n, 1, 1 }, .{ 256, 1, 1 });
 
             for (8..16) |p| {
-                try encodeLayer(ctx, kernels, weights_buf, plan, p, scratch, n, valid_len, args.audio_start, pos_offset, cache, visit);
+                try encodeLayer(ctx, kernels, weights_buf, plan, p, scratch, n, valid_len, args.audio_start, pos_offset, cache, visit, args);
+                maybeCaptureTap(ctx, kernels, scratch, n, cfg.d_model, visit, args);
                 visit += 1;
             }
         }
         for (16..24) |p| {
-            try encodeLayer(ctx, kernels, weights_buf, plan, p, scratch, n, valid_len, args.audio_start, pos_offset, cache, visit);
+            try encodeLayer(ctx, kernels, weights_buf, plan, p, scratch, n, valid_len, args.audio_start, pos_offset, cache, visit, args);
+            maybeCaptureTap(ctx, kernels, scratch, n, cfg.d_model, visit, args);
             visit += 1;
         }
     } else {
         for (0..cfg.num_layers) |p| {
-            try encodeLayer(ctx, kernels, weights_buf, plan, p, scratch, n, valid_len, args.audio_start, pos_offset, args.cache, p);
+            try encodeLayer(ctx, kernels, weights_buf, plan, p, scratch, n, valid_len, args.audio_start, pos_offset, args.cache, p, args);
+            maybeCaptureTap(ctx, kernels, scratch, n, cfg.d_model, p, args);
         }
     }
 
     // Final zero-centered RMSNorm -> `scratch.norm_bf16`
     dispatchRmsNorm(ctx, kernels, scratch.x_f32.slice(&scratch.buf), plan.final_norm.slice(weights_buf), scratch.norm_bf16.slice(&scratch.buf), n, cfg.d_model, cfg.rms_eps);
 
-    if (args.cache) |c| {
-        c.pos += n;
+    if (!args.verify_mode) {
+        if (args.cache) |c| {
+            c.pos += n;
+        }
     }
 }
 
@@ -735,9 +936,11 @@ fn encodeLayer(
     pos_offset: u32,
     cache_opt: ?*VisitCache,
     visit_idx: usize,
+    args: ForwardArgs,
 ) !void {
     const cfg = plan.cfg;
     const lw = plan.layers[physical_idx];
+    const q8_opt = args.q8_weights;
 
     // 1. Pre-attention zero-centered RMSNorm -> `scratch.norm_bf16`
     dispatchRmsNorm(ctx, kernels, scratch.x_f32.slice(&scratch.buf), lw.input_norm.slice(weights_buf), scratch.norm_bf16.slice(&scratch.buf), n, cfg.d_model, cfg.rms_eps);
@@ -746,16 +949,52 @@ fn encodeLayer(
 
     if (lw.is_full_attn) {
         const a = lw.mixer.attn;
-        const qv = try projectSiblings(2, ctx, kernels, weights_buf, scratch, n, cfg.d_model, .{ a.q_proj, a.v_proj }, .{ scratch.qkv_bf16, scratch.v_proj }, false);
-        try kernels.linearBf16(ctx, n, cfg.kvDim(), cfg.d_model, scratch.norm_bf16.slice(&scratch.buf), a.k_proj.slice(weights_buf), scratch.k_proj.slice(&scratch.buf), null, false, false);
+        var q_slice = scratch.qkv_bf16.slice(&scratch.buf);
+        const k_slice = scratch.k_proj.slice(&scratch.buf);
+        var v_slice = scratch.v_proj.slice(&scratch.buf);
+
+        if (q8_opt) |qw| {
+            const qa = qw.layers[physical_idx].mixer.attn;
+            const qkv_s = qa.qkv_q8.slices(&qw.buf);
+            kernels.splitQ8Bf16(
+                ctx,
+                n,
+                cfg.qProjDim() + 2 * cfg.kvDim(),
+                cfg.qProjDim(),
+                cfg.kvDim(),
+                cfg.d_model,
+                scratch.norm_bf16.slice(&scratch.buf),
+                qkv_s.quants,
+                qkv_s.scales,
+                q_slice,
+                k_slice,
+                v_slice,
+            );
+        } else if (n > 4 and cfg.d_model == 2048 and cfg.qProjDim() == 4096 and cfg.kvDim() == 512) {
+            scratch.norm_bf16.slice(&scratch.buf).setOn(ctx, 0);
+            a.q_proj.slice(weights_buf).setOn(ctx, 1);
+            a.k_proj.slice(weights_buf).setOn(ctx, 2);
+            a.v_proj.slice(weights_buf).setOn(ctx, 3);
+            q_slice.setOn(ctx, 4);
+            k_slice.setOn(ctx, 5);
+            v_slice.setOn(ctx, 6);
+            var rows_val = n;
+            ctx.setBytes(std.mem.asBytes(&rows_val), 7);
+            ctx.dispatchThreadgroups(kernels.bf16_qkv_nax_2048, .{ (4096 + 512 + 512) / 64, (n + 63) / 64, 1 }, .{ 128, 1, 1 });
+        } else {
+            const qv = try projectSiblings(2, ctx, kernels, weights_buf, scratch, n, cfg.d_model, .{ a.q_proj, a.v_proj }, .{ scratch.qkv_bf16, scratch.v_proj }, false);
+            try kernels.linearBf16(ctx, n, cfg.kvDim(), cfg.d_model, scratch.norm_bf16.slice(&scratch.buf), a.k_proj.slice(weights_buf), k_slice, null, false, false);
+            q_slice = qv[0].slice(&scratch.buf);
+            v_slice = qv[1].slice(&scratch.buf);
+        }
 
         const k_dst = if (cache_opt) |c| c.k_cache[visit_idx].slice(&c.buf) else scratch.k_stateless.slice(&scratch.buf);
         const v_dst = if (cache_opt) |c| c.v_cache[visit_idx].slice(&c.buf) else scratch.v_stateless.slice(&scratch.buf);
         const kv_stride: u32 = if (cache_opt) |c| c.max_ctx else n;
 
-        qv[0].slice(&scratch.buf).setOn(ctx, 0);
-        scratch.k_proj.slice(&scratch.buf).setOn(ctx, 1);
-        qv[1].slice(&scratch.buf).setOn(ctx, 2);
+        q_slice.setOn(ctx, 0);
+        k_slice.setOn(ctx, 1);
+        v_slice.setOn(ctx, 2);
         a.q_norm.slice(weights_buf).setOn(ctx, 3);
         a.k_norm.slice(weights_buf).setOn(ctx, 4);
         scratch.conv_bf16.slice(&scratch.buf).setOn(ctx, 5); // holds rotated `q_out [n, 2048]`
@@ -776,29 +1015,45 @@ fn encodeLayer(
         ctx.setBytes(std.mem.asBytes(&pp), 9);
         ctx.dispatchThreadgroups(kernels.qknorm_rope_bf16, .{ cfg.n_heads + cfg.n_kv_heads, n, 1 }, .{ 32, 1, 1 });
 
-        scratch.conv_bf16.slice(&scratch.buf).setOn(ctx, 0);
-        k_dst.setOn(ctx, 1);
-        v_dst.setOn(ctx, 2);
-        scratch.z_or_gate.slice(&scratch.buf).setOn(ctx, 3);
-        scratch.mix_out.slice(&scratch.buf).setOn(ctx, 4);
         const kv_len: u32 = if (cfg.bidirectional) valid_len else (pos_offset + n);
-        const sp: abi.AMAceSdpaParams = .{
-            .n_tokens = n,
-            .kv_len = kv_len,
-            .pos_offset = pos_offset,
-            .n_heads = cfg.n_heads,
-            .n_kv_heads = cfg.n_kv_heads,
-            .head_dim = cfg.head_dim,
-            .causal = if (cfg.bidirectional) 0 else 1,
-            .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(cfg.head_dim))),
-        };
-        ctx.setBytes(std.mem.asBytes(&sp), 5);
-        ctx.dispatchThreadgroups(kernels.sdpa_gated_bf16, .{ cfg.n_heads, n, 1 }, .{ 128, 1, 1 });
+        kernels.sdpaGqa(
+            ctx,
+            scratch.conv_bf16.slice(&scratch.buf),
+            k_dst,
+            v_dst,
+            scratch.z_or_gate.slice(&scratch.buf),
+            scratch.mix_out.slice(&scratch.buf),
+            scratch.split_acc.slice(&scratch.buf),
+            scratch.split_ml.slice(&scratch.buf),
+            n,
+            kv_len,
+            pos_offset,
+            cfg.n_heads,
+            cfg.n_kv_heads,
+            cfg.head_dim,
+            !cfg.bidirectional,
+            true,
+        );
 
         if (has_refiner) {
             try kernels.linearBf16(ctx, n, cfg.d_model, cfg.attnDim(), scratch.mix_out.slice(&scratch.buf), a.o_proj.slice(weights_buf), scratch.update_bf16.slice(&scratch.buf), null, false, false);
             dispatchRefiner(ctx, kernels, weights_buf, lw.refiner.?, scratch.update_bf16.slice(&scratch.buf), scratch.conv_bf16.slice(&scratch.buf), cfg.attnDim(), audio_start, valid_len, cfg.n_heads, cfg.head_dim);
             dispatchAddBf16ToF32(ctx, kernels, scratch.update_bf16.slice(&scratch.buf), scratch.x_f32.slice(&scratch.buf), n * cfg.d_model);
+        } else if (q8_opt) |qw| {
+            const o_s = qw.layers[physical_idx].mixer.attn.o_q8.slices(&qw.buf);
+            kernels.linearQ8(
+                ctx,
+                n,
+                cfg.d_model,
+                cfg.attnDim(),
+                scratch.mix_out.slice(&scratch.buf),
+                o_s.quants,
+                o_s.scales,
+                scratch.x_f32.slice(&scratch.buf),
+                true,
+                true,
+                qw.f16_temp.slice(&qw.buf),
+            );
         } else {
             try kernels.linearBf16(ctx, n, cfg.d_model, cfg.attnDim(), scratch.mix_out.slice(&scratch.buf), a.o_proj.slice(weights_buf), scratch.x_f32.slice(&scratch.buf), null, true, true);
         }
@@ -806,14 +1061,78 @@ fn encodeLayer(
         const g = lw.mixer.gdn;
         const reverse = cfg.bidirectional and ((physical_idx % 2) == 1);
         const has_state: u32 = if (cache_opt != null) 1 else 0;
+        const gdn_visit_idx: u32 = if (cache_opt) |c| c.gdn_index_of_visit[visit_idx] else 0;
 
-        const qkv_z = try projectSiblings(2, ctx, kernels, weights_buf, scratch, n, cfg.d_model, .{ g.in_proj_qkv, g.in_proj_z }, .{ scratch.qkv_bf16, scratch.z_or_gate }, false);
-        const ab = try projectSiblings(2, ctx, kernels, weights_buf, scratch, n, cfg.d_model, .{ g.in_proj_a, g.in_proj_b }, .{ scratch.gdn_a, scratch.gdn_b }, true);
+        // In speculative `verify_mode`, write `qkv` directly into `qkv_hist[gdn_visit_idx]` (`[8, 6144]` BF16)
+        // so committing `1 + accepted` tokens updates `conv_state` with zero extra buffer copies!
+        var qkv_slice: metal.BufferSlice = if (args.verify_mode and args.qkv_hist != null) blk: {
+            const qh = args.qkv_hist.?;
+            const slot_bytes = @as(usize, abi.AM_ACE_MAX_VERIFY) * cfg.gdnQkvDim() * @sizeOf(u16);
+            break :blk .{
+                .buf = qh.buf,
+                .offset = qh.offset + @as(usize, gdn_visit_idx) * slot_bytes,
+                .byte_len = @as(usize, n) * cfg.gdnQkvDim() * @sizeOf(u16),
+            };
+        } else scratch.qkv_bf16.slice(&scratch.buf);
+        var z_slice: metal.BufferSlice = scratch.z_or_gate.slice(&scratch.buf);
+        var a_slice: metal.BufferSlice = scratch.gdn_a.slice(&scratch.buf);
+        var b_slice: metal.BufferSlice = scratch.gdn_b.slice(&scratch.buf);
 
-        const conv_st = if (cache_opt) |c| c.conv_state[visit_idx].slice(&c.buf) else qkv_z[0].slice(&scratch.buf);
+        if (q8_opt) |qw| {
+            const qg = qw.layers[physical_idx].mixer.gdn;
+            const qz_s = qg.qkv_z_q8.slices(&qw.buf);
+            kernels.splitQ8Bf16(
+                ctx,
+                n,
+                cfg.gdnQkvDim() + cfg.gdnValDim(),
+                cfg.gdnQkvDim(),
+                cfg.gdnValDim(),
+                cfg.d_model,
+                scratch.norm_bf16.slice(&scratch.buf),
+                qz_s.quants,
+                qz_s.scales,
+                qkv_slice,
+                z_slice,
+                z_slice,
+            );
+            scratch.norm_bf16.slice(&scratch.buf).setOn(ctx, 0);
+            g.in_proj_a.slice(weights_buf).setOn(ctx, 1);
+            g.in_proj_b.slice(weights_buf).setOn(ctx, 2);
+            a_slice.setOn(ctx, 3);
+            b_slice.setOn(ctx, 4);
+            var rows_val = n;
+            ctx.setBytes(std.mem.asBytes(&rows_val), 5);
+            ctx.dispatchThreadgroups(kernels.bf16_ab_f32, .{ 8, (n + 7) / 8, 1 }, .{ 128, 1, 1 });
+        } else if (n > 4 and cfg.d_model == 2048 and cfg.gdnQkvDim() == 6144 and cfg.gdnValDim() == 2048 and cfg.n_v == 16) {
+            scratch.norm_bf16.slice(&scratch.buf).setOn(ctx, 0);
+            g.in_proj_qkv.slice(weights_buf).setOn(ctx, 1);
+            g.in_proj_z.slice(weights_buf).setOn(ctx, 2);
+            qkv_slice.setOn(ctx, 3);
+            z_slice.setOn(ctx, 4);
+            var rows_val = n;
+            ctx.setBytes(std.mem.asBytes(&rows_val), 5);
+            ctx.dispatchThreadgroups(kernels.bf16_qkv_z_nax_2048, .{ (6144 + 2048) / 64, (n + 63) / 64, 1 }, .{ 128, 1, 1 });
+
+            scratch.norm_bf16.slice(&scratch.buf).setOn(ctx, 0);
+            g.in_proj_a.slice(weights_buf).setOn(ctx, 1);
+            g.in_proj_b.slice(weights_buf).setOn(ctx, 2);
+            a_slice.setOn(ctx, 3);
+            b_slice.setOn(ctx, 4);
+            ctx.setBytes(std.mem.asBytes(&rows_val), 5);
+            ctx.dispatchThreadgroups(kernels.bf16_ab_f32, .{ 8, (n + 7) / 8, 1 }, .{ 128, 1, 1 });
+        } else {
+            const qkv_z = try projectSiblings(2, ctx, kernels, weights_buf, scratch, n, cfg.d_model, .{ g.in_proj_qkv, g.in_proj_z }, .{ scratch.qkv_bf16, scratch.z_or_gate }, false);
+            const ab = try projectSiblings(2, ctx, kernels, weights_buf, scratch, n, cfg.d_model, .{ g.in_proj_a, g.in_proj_b }, .{ scratch.gdn_a, scratch.gdn_b }, true);
+            qkv_slice = qkv_z[0].slice(&scratch.buf);
+            z_slice = qkv_z[1].slice(&scratch.buf);
+            a_slice = ab[0].slice(&scratch.buf);
+            b_slice = ab[1].slice(&scratch.buf);
+        }
+
+        const conv_st = if (cache_opt) |c| c.conv_state[visit_idx].slice(&c.buf) else qkv_slice;
         const rec_st = if (cache_opt) |c| c.rec_state[visit_idx].slice(&c.buf) else scratch.x_f32.slice(&scratch.buf);
 
-        qkv_z[0].slice(&scratch.buf).setOn(ctx, 0);
+        qkv_slice.setOn(ctx, 0);
         g.conv1d.slice(weights_buf).setOn(ctx, 1);
         conv_st.setOn(ctx, 2);
         scratch.conv_bf16.slice(&scratch.buf).setOn(ctx, 3);
@@ -828,37 +1147,63 @@ fn encodeLayer(
         ctx.setBytes(std.mem.asBytes(&cp), 4);
         ctx.dispatchThreadgroups(kernels.gdn_conv1d_silu_bf16, .{ (cfg.gdnQkvDim() + 255) / 256, n, 1 }, .{ 256, 1, 1 });
 
-        if (cache_opt != null) {
-            qkv_z[0].slice(&scratch.buf).setOn(ctx, 0);
+        if (cache_opt != null and !args.verify_mode) {
+            qkv_slice.setOn(ctx, 0);
             conv_st.setOn(ctx, 1);
             ctx.setBytes(std.mem.asBytes(&cp), 2);
             ctx.dispatchThreadgroups(kernels.gdn_conv_state_update, .{ (cfg.gdnQkvDim() + 255) / 256, 1, 1 }, .{ 256, 1, 1 });
         }
 
-        scratch.conv_bf16.slice(&scratch.buf).setOn(ctx, 0);
-        ab[0].slice(&scratch.buf).setOn(ctx, 1);
-        ab[1].slice(&scratch.buf).setOn(ctx, 2);
-        g.A_log.slice(weights_buf).setOn(ctx, 3);
-        g.dt_bias.slice(weights_buf).setOn(ctx, 4);
-        rec_st.setOn(ctx, 5);
-        scratch.mix_out.slice(&scratch.buf).setOn(ctx, 6);
-        const sp: abi.AMAceGdnScanParams = .{
-            .n_tokens = n,
-            .n_k = cfg.n_k,
-            .n_v = cfg.n_v,
-            .dk = cfg.dk,
-            .dv = cfg.dv,
-            .has_state = has_state,
-            .reverse = if (reverse) 1 else 0,
-            .valid_len = valid_len,
-            .eps = cfg.rms_eps,
-            .q_inv_scale = 1.0 / @sqrt(@as(f32, @floatFromInt(cfg.dk))),
-        };
-        ctx.setBytes(std.mem.asBytes(&sp), 7);
-        ctx.dispatchThreadgroups(kernels.gdn_scan_bf16, .{ cfg.n_v, (cfg.dv + abi.AM_ACE_GDN_ROWS - 1) / abi.AM_ACE_GDN_ROWS, 1 }, .{ 128, 1, 1 });
+        if (args.verify_mode and cache_opt != null and args.rec_hist != null) {
+            const c = cache_opt.?;
+            scratch.conv_bf16.slice(&scratch.buf).setOn(ctx, 0);
+            a_slice.setOn(ctx, 1);
+            b_slice.setOn(ctx, 2);
+            g.A_log.slice(weights_buf).setOn(ctx, 3);
+            g.dt_bias.slice(weights_buf).setOn(ctx, 4);
+            rec_st.setOn(ctx, 5);
+            args.rec_hist.?.setOn(ctx, 6);
+            scratch.mix_out.slice(&scratch.buf).setOn(ctx, 7);
+            const vp: abi.AMAceGdnVerifyParams = .{
+                .n_tokens = n,
+                .n_k = cfg.n_k,
+                .n_v = cfg.n_v,
+                .dk = cfg.dk,
+                .dv = cfg.dv,
+                .gdn_visit_idx = gdn_visit_idx,
+                .num_gdn_visits = c.num_gdn_visits,
+                .eps = cfg.rms_eps,
+                .q_inv_scale = 1.0 / @sqrt(@as(f32, @floatFromInt(cfg.dk))),
+                .pad0 = 0,
+            };
+            ctx.setBytes(std.mem.asBytes(&vp), 8);
+            ctx.dispatchThreadgroups(kernels.gdn_scan_verify_bf16, .{ cfg.n_v, (cfg.dv + abi.AM_ACE_GDN_ROWS - 1) / abi.AM_ACE_GDN_ROWS, 1 }, .{ 128, 1, 1 });
+        } else {
+            scratch.conv_bf16.slice(&scratch.buf).setOn(ctx, 0);
+            a_slice.setOn(ctx, 1);
+            b_slice.setOn(ctx, 2);
+            g.A_log.slice(weights_buf).setOn(ctx, 3);
+            g.dt_bias.slice(weights_buf).setOn(ctx, 4);
+            rec_st.setOn(ctx, 5);
+            scratch.mix_out.slice(&scratch.buf).setOn(ctx, 6);
+            const sp: abi.AMAceGdnScanParams = .{
+                .n_tokens = n,
+                .n_k = cfg.n_k,
+                .n_v = cfg.n_v,
+                .dk = cfg.dk,
+                .dv = cfg.dv,
+                .has_state = has_state,
+                .reverse = if (reverse) 1 else 0,
+                .valid_len = valid_len,
+                .eps = cfg.rms_eps,
+                .q_inv_scale = 1.0 / @sqrt(@as(f32, @floatFromInt(cfg.dk))),
+            };
+            ctx.setBytes(std.mem.asBytes(&sp), 7);
+            ctx.dispatchThreadgroups(kernels.gdn_scan_bf16, .{ cfg.n_v, (cfg.dv + abi.AM_ACE_GDN_ROWS - 1) / abi.AM_ACE_GDN_ROWS, 1 }, .{ 128, 1, 1 });
+        }
 
         scratch.mix_out.slice(&scratch.buf).setOn(ctx, 0);
-        qkv_z[1].slice(&scratch.buf).setOn(ctx, 1);
+        z_slice.setOn(ctx, 1);
         g.norm.slice(weights_buf).setOn(ctx, 2);
         scratch.mix_out.slice(&scratch.buf).setOn(ctx, 3);
         const gp: abi.AMAceGdnGateParams = .{
@@ -874,6 +1219,21 @@ fn encodeLayer(
             try kernels.linearBf16(ctx, n, cfg.d_model, cfg.gdnValDim(), scratch.mix_out.slice(&scratch.buf), g.out_proj.slice(weights_buf), scratch.update_bf16.slice(&scratch.buf), null, false, false);
             dispatchRefiner(ctx, kernels, weights_buf, lw.refiner.?, scratch.update_bf16.slice(&scratch.buf), scratch.conv_bf16.slice(&scratch.buf), cfg.gdnQkvDim(), audio_start, valid_len, cfg.n_k, cfg.dk);
             dispatchAddBf16ToF32(ctx, kernels, scratch.update_bf16.slice(&scratch.buf), scratch.x_f32.slice(&scratch.buf), n * cfg.d_model);
+        } else if (q8_opt) |qw| {
+            const out_s = qw.layers[physical_idx].mixer.gdn.out_q8.slices(&qw.buf);
+            kernels.linearQ8(
+                ctx,
+                n,
+                cfg.d_model,
+                cfg.gdnValDim(),
+                scratch.mix_out.slice(&scratch.buf),
+                out_s.quants,
+                out_s.scales,
+                scratch.x_f32.slice(&scratch.buf),
+                true,
+                true,
+                qw.f16_temp.slice(&qw.buf),
+            );
         } else {
             try kernels.linearBf16(ctx, n, cfg.d_model, cfg.gdnValDim(), scratch.mix_out.slice(&scratch.buf), g.out_proj.slice(weights_buf), scratch.x_f32.slice(&scratch.buf), null, true, true);
         }
@@ -882,16 +1242,77 @@ fn encodeLayer(
     // 2. Post-attention RMSNorm + SwiGLU MLP + residual into `scratch.x_f32`
     dispatchRmsNorm(ctx, kernels, scratch.x_f32.slice(&scratch.buf), lw.post_norm.slice(weights_buf), scratch.norm_bf16.slice(&scratch.buf), n, cfg.d_model, cfg.rms_eps);
 
-    const gate_up = try projectSiblings(2, ctx, kernels, weights_buf, scratch, n, cfg.d_model, .{ lw.gate_proj, lw.up_proj }, .{ scratch.gate_bf16, scratch.up_bf16 }, false);
+    if (q8_opt) |qw| {
+        const ql = qw.layers[physical_idx];
+        const gs = ql.gate_q8.slices(&qw.buf);
+        const us = ql.up_q8.slices(&qw.buf);
+        const ds = ql.down_q8.slices(&qw.buf);
+        if (n >= 32) {
+            kernels.linearQ8(ctx, n, cfg.ff_dim, cfg.d_model, scratch.norm_bf16.slice(&scratch.buf), gs.quants, gs.scales, scratch.gate_bf16.slice(&scratch.buf), false, false, qw.f16_temp.slice(&qw.buf));
+            kernels.linearQ8(ctx, n, cfg.ff_dim, cfg.d_model, scratch.norm_bf16.slice(&scratch.buf), us.quants, us.scales, scratch.up_bf16.slice(&scratch.buf), false, false, qw.f16_temp.slice(&qw.buf));
+            scratch.gate_bf16.slice(&scratch.buf).setOn(ctx, 0);
+            scratch.up_bf16.slice(&scratch.buf).setOn(ctx, 1);
+            scratch.ff_bf16.slice(&scratch.buf).setOn(ctx, 2);
+            const ep: abi.AMAceElemParams = .{ .count = n * cfg.ff_dim };
+            ctx.setBytes(std.mem.asBytes(&ep), 3);
+            ctx.dispatchThreadgroups(kernels.swiglu_bf16, .{ (ep.count + 255) / 256, 1, 1 }, .{ 256, 1, 1 });
+        } else {
+            kernels.gateUpSwigluQ8(
+                ctx,
+                n,
+                cfg.ff_dim,
+                cfg.d_model,
+                scratch.norm_bf16.slice(&scratch.buf),
+                gs.quants,
+                gs.scales,
+                us.quants,
+                us.scales,
+                scratch.ff_bf16.slice(&scratch.buf),
+            );
+        }
+        kernels.linearQ8(
+            ctx,
+            n,
+            cfg.d_model,
+            cfg.ff_dim,
+            scratch.ff_bf16.slice(&scratch.buf),
+            ds.quants,
+            ds.scales,
+            scratch.x_f32.slice(&scratch.buf),
+            true,
+            true,
+            qw.f16_temp.slice(&qw.buf),
+        );
+    } else if (n > 4 and cfg.d_model == 2048 and cfg.ff_dim == 6144) {
+        scratch.norm_bf16.slice(&scratch.buf).setOn(ctx, 0);
+        lw.gate_proj.slice(weights_buf).setOn(ctx, 1);
+        lw.up_proj.slice(weights_buf).setOn(ctx, 2);
+        scratch.ff_bf16.slice(&scratch.buf).setOn(ctx, 3);
+        var rows_val = n;
+        ctx.setBytes(std.mem.asBytes(&rows_val), 4);
+        ctx.dispatchThreadgroups(kernels.gemm_bf16_swiglu_2048, .{ 6144 / 64, (n + 63) / 64, 1 }, .{ 128, 1, 1 });
+        try kernels.linearBf16(ctx, n, cfg.d_model, cfg.ff_dim, scratch.ff_bf16.slice(&scratch.buf), lw.down_proj.slice(weights_buf), scratch.x_f32.slice(&scratch.buf), null, true, true);
+    } else if (n > 4 and cfg.d_model == 1024 and cfg.ff_dim == 3584) {
+        scratch.norm_bf16.slice(&scratch.buf).setOn(ctx, 0);
+        lw.gate_proj.slice(weights_buf).setOn(ctx, 1);
+        lw.up_proj.slice(weights_buf).setOn(ctx, 2);
+        scratch.ff_bf16.slice(&scratch.buf).setOn(ctx, 3);
+        var rows_val = n;
+        ctx.setBytes(std.mem.asBytes(&rows_val), 4);
+        ctx.dispatchThreadgroups(kernels.gemm_bf16_swiglu_1024, .{ 3584 / 64, (n + 63) / 64, 1 }, .{ 128, 1, 1 });
+        try kernels.linearBf16(ctx, n, cfg.d_model, cfg.ff_dim, scratch.ff_bf16.slice(&scratch.buf), lw.down_proj.slice(weights_buf), scratch.x_f32.slice(&scratch.buf), null, true, true);
+    } else {
+        const gate_up = try projectSiblings(2, ctx, kernels, weights_buf, scratch, n, cfg.d_model, .{ lw.gate_proj, lw.up_proj }, .{ scratch.gate_bf16, scratch.up_bf16 }, false);
 
-    gate_up[0].slice(&scratch.buf).setOn(ctx, 0);
-    gate_up[1].slice(&scratch.buf).setOn(ctx, 1);
-    scratch.ff_bf16.slice(&scratch.buf).setOn(ctx, 2);
-    const ep: abi.AMAceElemParams = .{ .count = n * cfg.ff_dim };
-    ctx.setBytes(std.mem.asBytes(&ep), 3);
-    ctx.dispatchThreadgroups(kernels.swiglu_bf16, .{ (ep.count + 255) / 256, 1, 1 }, .{ 256, 1, 1 });
+        gate_up[0].slice(&scratch.buf).setOn(ctx, 0);
+        gate_up[1].slice(&scratch.buf).setOn(ctx, 1);
+        scratch.ff_bf16.slice(&scratch.buf).setOn(ctx, 2);
+        const ep: abi.AMAceElemParams = .{ .count = n * cfg.ff_dim };
+        ctx.setBytes(std.mem.asBytes(&ep), 3);
+        ctx.dispatchThreadgroups(kernels.swiglu_bf16, .{ (ep.count + 255) / 256, 1, 1 }, .{ 256, 1, 1 });
 
-    try kernels.linearBf16(ctx, n, cfg.d_model, cfg.ff_dim, scratch.ff_bf16.slice(&scratch.buf), lw.down_proj.slice(weights_buf), scratch.x_f32.slice(&scratch.buf), null, true, true);
+        try kernels.linearBf16(ctx, n, cfg.d_model, cfg.ff_dim, scratch.ff_bf16.slice(&scratch.buf), lw.down_proj.slice(weights_buf), scratch.x_f32.slice(&scratch.buf), null, true, true);
+    }
 }
 
 fn dispatchRefiner(

@@ -2,6 +2,12 @@
 #define AM_ACEMUSIC_ABI_H
 
 #define AM_ACE_GDN_ROWS 8u
+#define AM_ACE_MAX_SPLITS 64u
+#define AM_ACE_TOPK_GROUPS 64u
+#define AM_ACE_TOPK_MAX_K 128u
+#define AM_ACE_MAX_VERIFY 8u
+#define AM_ACE_NUM_TAPS 5u
+#define AM_ACE_NUM_GDN_VISITS 24u
 
 typedef struct {
     unsigned int n_tokens;
@@ -138,5 +144,86 @@ typedef struct {
     unsigned int d_model;
     unsigned int patch_stride;
 } AMAceDitSeqParams;
+
+typedef struct {
+    unsigned int n_tokens;
+    unsigned int kv_len;
+    unsigned int pos_offset;
+    unsigned int n_heads;
+    unsigned int n_kv_heads;
+    unsigned int head_dim;
+    unsigned int causal;
+    unsigned int has_gate;
+    unsigned int num_splits;
+    unsigned int split_kv;
+    float scale;
+    unsigned int pad0;
+} AMAceSdpaSplitParams;
+
+typedef struct {
+    unsigned int M;
+    unsigned int N;
+    unsigned int K;
+    unsigned int flags;
+    unsigned int n0;
+    unsigned int n1;
+} AMAceQ8LinearParams;
+
+typedef struct {
+    unsigned int n_tokens;
+    unsigned int d_model;
+    unsigned int tap_slot;
+    unsigned int num_taps;
+} AMAceTapCopyParams;
+
+typedef struct {
+    unsigned int n_tokens;
+    unsigned int n_k;
+    unsigned int n_v;
+    unsigned int dk;
+    unsigned int dv;
+    unsigned int gdn_visit_idx;
+    unsigned int num_gdn_visits;
+    float eps;
+    float q_inv_scale;
+    unsigned int pad0;
+} AMAceGdnVerifyParams;
+
+typedef struct {
+    unsigned int num_gdn_visits;
+    unsigned int accepted_step;
+    unsigned int committed_rows;
+    unsigned int channels;
+    unsigned int state_elems;
+    unsigned int max_verify_rows;
+} AMAceGdnCommitParams;
+
+typedef struct {
+    unsigned int slot_idx;
+    unsigned int vocab_offset;
+    unsigned int vocab_count;
+    unsigned int rank;
+} AMAceMarkovParams;
+
+typedef struct {
+    unsigned int n_rows;
+    unsigned int row_offset;
+    unsigned int vocab_stride;
+    unsigned int vocab_first;
+    unsigned int vocab_count;
+    unsigned int is_music_stage;
+    unsigned int stop_lo;
+    unsigned int stop_hi;
+    unsigned int music_first;
+    unsigned int music_last;
+    unsigned int limit;
+    unsigned int hist_len;
+    unsigned int window;
+    unsigned int do_sample;
+    float penalty;
+    float inv_temp;
+    float top_p;
+    unsigned int pad0;
+} AMAceTopkParams;
 
 #endif

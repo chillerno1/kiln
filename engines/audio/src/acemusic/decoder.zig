@@ -516,7 +516,7 @@ pub const Engine = struct {
                 .out_col_offset = 0,
             };
             ctx.setBytes(std.mem.asBytes(&ocp), 4);
-            ctx.dispatchThreadgroups(kernels.output_conv7x7_f32, .{ 2048, stft_frames, 1 }, .{ 32, 1, 1 });
+            ctx.dispatchThreadgroups(kernels.output_conv7x7_f32, .{ (2048 + 15) / 16, stft_frames, 1 }, .{ 128, 1, 1 });
         }
 
         // 5. 4096-pt Inverse Real FFT across all `2 * stft_frames` frames
@@ -643,26 +643,25 @@ pub const Engine = struct {
         }
     }
 
-    /// Decodes a latent window `[total_frames, 128]` from `start_sample` onwards using 128-frame
-    /// chunks (`32`-frame overlap, `16`-frame interior margin), returning planar stereo `[2, out_samples]` FP32.
-    pub fn decodeLatentAlloc(
+    /// Decodes a latent sequence `[total_frames, 128]` from `start_sample` onwards directly into
+    /// caller-owned planar stereo `out [2 * (total_frames * spl - start_sample)]` FP32.
+    pub fn decodeLatentInto(
         self: *Engine,
-        allocator: Allocator,
         ctx: metal.MetalCtx,
         kernels: *const common.Kernels,
         latent: []const f32,
         total_frames: usize,
         start_sample: usize,
+        out: []f32,
         gpu_ms_out: *f64,
-    ) ![]f32 {
+    ) !void {
         const spl: usize = self.cfg.samples_per_latent;
         std.debug.assert(latent.len == total_frames * 128);
         const total_samples = total_frames * spl;
         if (start_sample > total_samples) return error.InvalidDecoderStartSample;
         const out_frames = total_samples - start_sample;
-        const out = try allocator.alloc(f32, 2 * out_frames);
-        errdefer allocator.free(out);
-        if (out_frames == 0) return out;
+        std.debug.assert(out.len == 2 * out_frames);
+        if (out_frames == 0) return;
 
         const out_l = out[0..out_frames];
         const out_r = out[out_frames .. 2 * out_frames];
@@ -704,6 +703,27 @@ pub const Engine = struct {
             start += hop;
         }
         std.debug.assert(written == out_frames);
+    }
+
+    /// Decodes a latent window `[total_frames, 128]` from `start_sample` onwards using 128-frame
+    /// chunks (`32`-frame overlap, `16`-frame interior margin), returning planar stereo `[2, out_samples]` FP32.
+    pub fn decodeLatentAlloc(
+        self: *Engine,
+        allocator: Allocator,
+        ctx: metal.MetalCtx,
+        kernels: *const common.Kernels,
+        latent: []const f32,
+        total_frames: usize,
+        start_sample: usize,
+        gpu_ms_out: *f64,
+    ) ![]f32 {
+        const spl: usize = self.cfg.samples_per_latent;
+        const total_samples = total_frames * spl;
+        if (start_sample > total_samples) return error.InvalidDecoderStartSample;
+        const out_frames = total_samples - start_sample;
+        const out = try allocator.alloc(f32, 2 * out_frames);
+        errdefer allocator.free(out);
+        try self.decodeLatentInto(ctx, kernels, latent, total_frames, start_sample, out, gpu_ms_out);
         return out;
     }
 };

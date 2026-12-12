@@ -27,6 +27,15 @@ pub fn envYue2Dir() ?[]const u8 {
     return if (path.len == 0) null else path;
 }
 
+pub fn envAceMusicDir() ?[]const u8 {
+    if (std.c.getenv("KILN_ACEMUSIC_DIR")) |p| {
+        const s = std.mem.span(p);
+        if (s.len > 0) return s;
+    }
+    const path = std.mem.span(std.c.getenv("AUDIOMAX_ACEMUSIC_DIR") orelse return null);
+    return if (path.len == 0) null else path;
+}
+
 pub const Metrics = struct {
     map_ms: f64,
     pack_ms: f64,

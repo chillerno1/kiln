@@ -8146,6 +8146,9 @@ kernel void q4_topk16_stage1(
 
     threadgroup float sg_v[8];
     threadgroup uint32_t sg_i[8];
+    // SIMD group zero can reuse sg_i[0] before the others read the current
+    // winner. The next reduction barrier protects a separate broadcast slot.
+    threadgroup uint32_t winner;
 
     const size_t out_off = (size_t(row) * size_t(p.num_chunks) + chunk) * size_t(p.top_k);
     for (uint k = 0u; k < p.top_k; ++k) {
@@ -8170,15 +8173,14 @@ kernel void q4_topk16_stage1(
             const float gm = simd_max(tv);
             const uint gi = simd_min((tv == gm) ? ti : 0xFFFFFFFFu);
             if (lane == 0u) {
-                sg_v[0] = gm;
-                sg_i[0] = gi;
+                winner = gi;
                 part_val[out_off + k] = gm;
                 part_id[out_off + k] = gi;
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        const uint win = sg_i[0];
+        const uint win = winner;
         if (win == i0) v0 = -INFINITY;
         else if (win == i1) v1 = -INFINITY;
         else if (win == i2) v2 = -INFINITY;
@@ -8208,6 +8210,9 @@ kernel void q4_topk16_stage2(
 
     threadgroup float sg_v[8];
     threadgroup uint32_t sg_i[8];
+    // SIMD group zero can reuse sg_i[0] before the others read the current
+    // winner. The next reduction barrier protects a separate broadcast slot.
+    threadgroup uint32_t winner;
 
     const size_t out_off = size_t(row) * size_t(K);
     for (uint k = 0u; k < K; ++k) {
@@ -8225,15 +8230,14 @@ kernel void q4_topk16_stage2(
             const float gm = simd_max(tv);
             const uint gi = simd_min((tv == gm) ? ti : 0xFFFFFFFFu);
             if (lane == 0u) {
-                sg_v[0] = gm;
-                sg_i[0] = gi;
+                winner = gi;
                 topk_val[out_off + k] = gm;
                 topk_id[out_off + k] = gi;
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        if (cur_i == sg_i[0] && tid < p.num_chunks) {
+        if (cur_i == winner && tid < p.num_chunks) {
             ptr += 1u;
             if (ptr < K) {
                 cur_v = part_val[base + ptr];

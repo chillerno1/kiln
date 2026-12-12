@@ -4,6 +4,7 @@ const api = @import("backend.zig");
 const sa3 = @import("sa3_backend.zig");
 const sa3_small = @import("sa3_small_backend.zig");
 const yue2 = @import("yue2_backend.zig");
+const acemusic = @import("acemusic_backend.zig");
 const Precision = @import("same_l.zig").Precision;
 
 pub const max_models = 16;
@@ -117,19 +118,21 @@ pub const DiscoveryConfig = struct {
     models_dir: []const u8 = "",
     yue2_quant: yue2.Quant = .auto,
     yue2_dir: []const u8 = "",
+    acemusic_dir: []const u8 = "",
     precision: Precision = .fp32,
 };
 
 /// Storage for compiled-in model factories. Keep at a stable address while
 /// the registry is in use, including while HTTP clients read descriptors.
 pub const Bundles = struct {
-    storage: struct { sa3.Backend, sa3_small.Backend, yue2.Backend } = undefined,
+    storage: struct { sa3.Backend, sa3_small.Backend, yue2.Backend, acemusic.Backend } = undefined,
 
     pub fn discover(self: *Bundles, registry: *ModelRegistry, allocator: std.mem.Allocator, io: std.Io, config: DiscoveryConfig) !void {
         self.storage = .{
             try sa3.Backend.discover(allocator, io, config.models_dir, config.precision),
             try sa3_small.Backend.discover(allocator, io, config.models_dir, config.precision),
             try yue2.Backend.discoverQuant(allocator, io, config.models_dir, config.yue2_dir, config.precision, config.yue2_quant),
+            try acemusic.Backend.discover(allocator, io, config.models_dir, config.acemusic_dir),
         };
         inline for (&self.storage) |*model| try registry.add(model.backend());
     }

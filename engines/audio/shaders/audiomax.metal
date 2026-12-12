@@ -247,3 +247,4 @@ inline void am_gemm_glu(device T* input, device T* weights, device T* output,
 #include "yue2_q8.metal"
 #include "yue2_flow.metal"
 #include "yue2_vae.metal"
+#include "acemusic.metal"

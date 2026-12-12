@@ -52,9 +52,10 @@ pub const UnifiedServeConfig = struct {
     inkling_kv: ink_specs.KvCacheMode = .q4,
     inkling_draft_depth: ?u32 = null,
 
-    // Audio (SA3 Medium, SA3 Small-Music, YuE2-RS-FTW-4.6B) options
+    // Audio (SA3 Medium, SA3 Small-Music, YuE2-RS-FTW-4.6B, ACE-Music-V1-Flash) options
     audio_models_dir: []const u8 = "",
     yue2_dir: []const u8 = "",
+    acemusic_dir: []const u8 = "",
     loras_dir: []const u8 = "",
     codec_precision: audio_same_l.Precision = .mlx_gpu_fixture,
     yue2_quant: audio_yue2.Quant = .auto,
@@ -118,6 +119,7 @@ pub fn hasAnyConfiguredModels(cfg: UnifiedServeConfig) bool {
         cfg.inkling_model_dir != null or
         cfg.audio_models_dir.len > 0 or
         cfg.yue2_dir.len > 0 or
+        cfg.acemusic_dir.len > 0 or
         cfg.jev_model_path != null or
         cfg.clef_model_dir != null or
         cfg.speech_enabled or
@@ -242,7 +244,7 @@ pub fn serveUnified(
         if (audio_metallib_z) |p| allocator.free(p);
     }
 
-    if (cfg.audio_models_dir.len > 0 or cfg.yue2_dir.len > 0) {
+    if (cfg.audio_models_dir.len > 0 or cfg.yue2_dir.len > 0 or cfg.acemusic_dir.len > 0) {
         const mlib = try std.fs.path.joinZ(allocator, &.{ exe_dir, "kiln_audio.metallib" });
         audio_metallib_z = mlib;
 
@@ -253,6 +255,7 @@ pub fn serveUnified(
         try ab.bundles.discover(&ab.registry, allocator, io, .{
             .models_dir = cfg.audio_models_dir,
             .yue2_dir = cfg.yue2_dir,
+            .acemusic_dir = cfg.acemusic_dir,
             .yue2_quant = cfg.yue2_quant,
             .precision = cfg.codec_precision,
         });

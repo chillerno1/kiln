@@ -43,7 +43,7 @@ const help_text =
     \\             [--qwen4-prefill-mode int8|bf16] [--qwen4-prefill-chunk 4096]
     \\             [--qwen4-temperature 0.6] [--qwen4-top-p 0.95] [--qwen4-top-k 20]
     \\             [--inkling-model DIR] [--inkling-kv q4|q8|bf16] [--inkling-ctx 1048576]
-    \\             [--audio-models-dir DIR] [--yue2-dir DIR] [--loras-dir DIR]
+    \\             [--audio-models-dir DIR] [--yue2-dir DIR] [--acemusic-dir DIR] [--loras-dir DIR]
     \\             [--codec-precision fast|fp32] [--yue2-quant auto|bf16|q8_0]
     \\             [--jev-model PATH_OR_DIR] [--jev-ctx 8192] [--jev-state-cache 16] [--jev-state-cache-tokens 8192]
     \\             [--clef-model DIR] [--clef-ctx 8192]
@@ -55,7 +55,7 @@ const help_text =
     \\  inkling    <serve|run|verify|profile|bench> [options]
     \\             Serves Inkling 2 Mini (1M-context looped hybrid SWA + strip convs + DSpark)
     \\  audio      <serve|generate|info|verify|bench> [options]
-    \\             Serves Stable Audio 3 Medium, Stable Audio 3 Small-Music (LoRA/DoRA), and YuE2-RS-FTW-4.6B
+    \\             Serves Stable Audio 3 Medium/Small-Music (LoRA/DoRA), YuE2-RS-FTW-4.6B, and ACE-Music-V1-Flash
     \\  jev        <serve|decide|bench> [options]
     \\             Serves Jevos (jevos-v4 / jev-*) zero-generation POST /v1/systemone typed decision model
     \\  clef       <serve|decide|bench> [options]
@@ -127,6 +127,7 @@ fn run(init: std.process.Init) !void {
                 "stable-audio-3-medium (audio)",
                 "stable-audio-3-sm-music (audio)",
                 "yue2-rs-ftw-4.6b (audio)",
+                "ace-music-v1-flash (audio)",
                 "jevos-v4 (jev)",
                 "clef-flash (clef)",
                 "parakeet-tdt-0.6b-v3 (speech)",
@@ -171,6 +172,7 @@ fn run(init: std.process.Init) !void {
                 .inkling_model_dir = envOpt("KILN_INKLING_MODEL_DIR"),
                 .audio_models_dir = envOpt("KILN_AUDIO_MODELS_DIR") orelse "",
                 .yue2_dir = envOpt("KILN_YUE2_DIR") orelse "",
+                .acemusic_dir = envOpt("KILN_ACEMUSIC_DIR") orelse "",
                 .loras_dir = envOpt("KILN_LORAS_DIR") orelse "",
                 .jev_model_path = envOpt("KILN_JEV_MODEL"),
                 .clef_model_dir = envOpt("KILN_CLEF_MODEL"),
@@ -228,6 +230,8 @@ fn run(init: std.process.Init) !void {
                     ucfg.audio_models_dir = val;
                 } else if (std.mem.eql(u8, flag, "--yue2-dir")) {
                     ucfg.yue2_dir = val;
+                } else if (std.mem.eql(u8, flag, "--acemusic-dir")) {
+                    ucfg.acemusic_dir = val;
                 } else if (std.mem.eql(u8, flag, "--loras-dir")) {
                     ucfg.loras_dir = val;
                 } else if (std.mem.eql(u8, flag, "--codec-precision")) {

@@ -5,6 +5,7 @@ const wav = @import("wav.zig");
 const weights = @import("model_weights.zig");
 const yue2 = @import("yue2_backend.zig");
 const yue2_common = @import("yue2/common.zig");
+const acemusic = @import("acemusic_backend.zig");
 const registry_mod = @import("registry.zig");
 const jobs = @import("job_runner.zig");
 const server = @import("server.zig");
@@ -562,17 +563,18 @@ fn syncPost(listener: *net.Server, runner: *jobs.JobRunner, body: []const u8, ra
     try testing.expectEqual(rate, (try wav.inspectPcm(reply.body())).sample_rate);
 }
 
-test "live registry discovers all three models and reports missing YuE2 assets independently" {
+test "live registry discovers all four models and reports missing YuE2/ACE-Music assets independently" {
     const dir = weights.envModelsDir() orelse return error.SkipZigTest;
     const yue2_dir = weights.envYue2Dir() orelse return error.SkipZigTest;
     var registry: registry_mod.ModelRegistry = .{};
     var bundles: registry_mod.Bundles = .{};
     try bundles.discover(&registry, allocator, io, .{ .models_dir = dir, .yue2_dir = yue2_dir });
-    try testing.expectEqual(@as(usize, 3), registry.count);
+    try testing.expectEqual(@as(usize, 4), registry.count);
     for ([_][]const u8{ api.default_model, small_id, yue2.id }, 0..) |id, i| {
         try testing.expectEqual(@as(?usize, i), registry.find(id));
         try testing.expect(registry.storage[i].backend.describe().available);
     }
+    try testing.expectEqual(@as(?usize, 3), registry.find(acemusic.id));
     registry = .{};
     try bundles.discover(&registry, allocator, io, .{ .models_dir = dir });
     try testing.expect(registry.storage[0].backend.describe().available);

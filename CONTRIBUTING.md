@@ -19,13 +19,16 @@ Before submitting a kernel change or new engine under `engines/<family>/`, follo
    - `zig build test -Doptimize=ReleaseFast --summary all`
    - Bit-exact tokenizer parity, golden reference parity, and `200/200` bit-locked speculative equivalence (`d=0 == d=k == auto`).
 
-## Privacy & Repository Hygiene
+## Privacy, Docs & Repository Hygiene
 
 Never commit hardcoded local paths (`/Users/...`, `/home/...`), machine hostnames, personal identifiers, model weight blobs, non-noreply commit emails, or unstripped binaries. All model directories must be configured through CLI flags or `KILN_*` environment variables.
 
-Enable the repository pre-push gate once per clone and run the privacy scanner before pushing:
+When adding or renaming engines, served model IDs, or CLI flags, update [`README.md`](./README.md), [`engines/README.md`](./engines/README.md), and `core/harness/docs.zig` in the same change.
+
+Enable the repository pre-push gate once per clone and run both the privacy and documentation checks before pushing:
 
 ```sh
 git config core.hooksPath tools/hooks
 zig build check-privacy
+zig build check-docs
 ```

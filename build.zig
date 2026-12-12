@@ -6,7 +6,7 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     const strip = b.option(bool, "strip", "Strip debug symbols and local paths") orelse (optimize != .debug);
 
-    // 1. Precompile all 4 Metal 4.0 shader libraries (core + audio + inkling + qwen4)
+    // 1. Precompile all 7 Metal 4.0 shader libraries (core + audio + inkling + qwen4 + jev + clef + speech)
     const core_metallib = support.addMetal4Library(b, .{
         .name = "kiln",
         .root_shader = b.path("shaders/kiln.metal"),
@@ -174,7 +174,25 @@ pub fn build(b: *std.Build) void {
         priv_step.dependOn(&priv_run.step);
     }
 
-    // 4. Comprehensive Test Suites (`zig build test` runs core + qwen4 + inkling + audio)
+    // Zero-Metal repository documentation link, registry, and CLI parity gate (runs on any CI runner + pre-push hook)
+    {
+        const docs_mod = b.createModule(.{
+            .root_source_file = b.path("core/docs_cli.zig"),
+            .target = target,
+            .optimize = optimize,
+        });
+        const docs_exe = b.addExecutable(.{
+            .name = "kiln-check-docs",
+            .root_module = docs_mod,
+        });
+        const docs_run = b.addRunArtifact(docs_exe);
+        docs_run.stdio = .inherit;
+        docs_run.addPassthruArgs();
+        const docs_step = b.step("check-docs", "Verify markdown links, engine/model doc parity, and CLI flag accuracy");
+        docs_step.dependOn(&docs_run.step);
+    }
+
+    // 4. Comprehensive Test Suites (`zig build test` runs core + qwen4 + inkling + jev + clef + speech + audio)
     const all_tests = b.step("test", "Run core and all engine unit + live Metal 4.0 GPU tests");
 
     // 4a. Core test suite

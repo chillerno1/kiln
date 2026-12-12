@@ -28,3 +28,7 @@ jobs:
       - name: Enforce zero PII, secrets, and non-noreply commit identities
         run: |
           zig build check-privacy
+
+      - name: Verify documentation links, model registry, and CLI parity
+        run: |
+          zig build check-docs

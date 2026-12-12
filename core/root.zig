@@ -19,3 +19,4 @@ pub const server = @import("serve/server.zig");
 pub const bench = @import("harness/bench.zig");
 pub const kb = @import("harness/kb.zig");
 pub const privacy = @import("harness/privacy.zig");
+pub const docs = @import("harness/docs.zig");

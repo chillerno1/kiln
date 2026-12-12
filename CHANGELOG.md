@@ -2,6 +2,24 @@
 
 All notable changes to `kiln` are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **Native Metal 4.0 `ace-music-v1-flash` Engine & Hill-Climb (`engines/audio/` & `engines/gateway.zig`):**
+  - Direct HuggingFace `.safetensors` + `tokenizer.json` loader for `ACE-Music-V1-Flash` (`--acemusic-dir` in `kiln audio serve` and `kiln serve`).
+  - Hill-climbed with load-time parallel `Q8_0` weight packing, 5-layer `Qwen3DSparkModel` single-CB speculative drafting, split-KV GQA-4 flash decoding (`405–417` music tok/s flat from `5 s` to `210 s`), zero-copy Metal 4.0 NAX FlashAttention-2 & fused BF16 DiT projections, and single-pass continuous ConvNeXt stereo vocoding (`28.19 s` / `7.42×` RT for a full `210 s` `cot=full` song, `25.06 s` / `8.37×` RT `cot=off`, `3.70 s` / `8.10×` RT for `30 s` `cot=off`).
+- **Speech ASR & Neural Speaker Diarization (`engines/speech/` & `engines/gateway.zig`):**
+  - Native `parakeet-tdt-0.6b-v3` (`24L` RelPos FastConformer + `2L` LSTM + TDT) and `whisper-large-v3-turbo` (`32L` hoisted-`Q` NAX FlashAttention-2 encoder + `4L` hoisted Cross-KV decoder), `AVAssetReader` + `AudioToolbox` zero-copy video/audio demux, fused in-SRAM STFT + 128-bin Slaney Log-Mel, `TitaNet-Large` (`192-D` AMX embeddings) + Eigen-Gap spectral diarization, CLI `kiln speech`, `/v1/speech/jobs`, and streaming `/v1/audio/transcriptions`.
+- **Typed Zero-Generation Decision Engines (`engines/jev/` & `engines/clef/`):**
+  - `jevos-v4` (`882M` `Q8_0` GGUF v3 + `PromptTree` + prefix state snapshots + PAVA calibration) and `clef-flash` (`9B` 32L Qwen3.5 GDN+FullAttn + `JointSchemaHead`) serving `POST /v1/systemone` (`noul`, `choice`, `score`).
+- **Repository Pre-Push Privacy & Docs Gates (`core/harness/privacy.zig`, `core/harness/docs.zig`, `tools/hooks/pre-push`):**
+  - Zero-Metal `kiln check-privacy` / `zig build check-privacy` and `kiln check-docs` / `zig build check-docs` wired into `tools/hooks/pre-push` and GitHub Actions CI.
+- **Qwen4 Local-Trace Hillclimb Toolkit (`tools/qwen4_hillclimb/`):**
+  - Trace harvesting, 40-layer differentiable MLX QLoRA training, selective `oQ8` overlay merging, and automated eval scripts.
+
+### Fixed
+- **`engines/qwen4` & `engines/gateway.zig`:** Fixed sparse QSA `s_q` threadgroup barrier race on `pos >= 2048`, DFlash2 `>2k` prefill sliding-window ring race, OpenAI streaming `tool_calls` deltas & tool-result ordering, and updated serving defaults to `low` reasoning effort and `T=1.0`.
+
 ## [0.1.1] - 2026-12-10
 
 ### Added

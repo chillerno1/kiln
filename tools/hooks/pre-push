@@ -1,17 +1,26 @@
 #!/bin/sh
 # Git pre-push hook for `kiln` (activate via `git config core.hooksPath tools/hooks`).
-# Enforces zero local paths, private hostnames, secrets, and non-noreply git commit identities.
+# Enforces zero local paths, private hostnames, secrets, non-noreply git commit identities,
+# and documentation integrity (relative links, model/engine registry parity, and CLI flags).
 set -eu
 
 repo_root="$(git rev-parse --show-toplevel)"
 cd "$repo_root"
 
-# Prefer installed `zig-out/bin/kiln` when up to date; fall back to `zig build check-privacy`.
-run_scan() {
+# Prefer installed `zig-out/bin/kiln` when up to date; fall back to `zig build <step>`.
+run_privacy_scan() {
     if [ -x "$repo_root/zig-out/bin/kiln" ]; then
         "$repo_root/zig-out/bin/kiln" check-privacy "$@"
     else
         zig build check-privacy -- "$@"
+    fi
+}
+
+run_docs_check() {
+    if [ -x "$repo_root/zig-out/bin/kiln" ]; then
+        "$repo_root/zig-out/bin/kiln" check-docs "$@"
+    else
+        zig build check-docs -- "$@"
     fi
 }
 
@@ -23,17 +32,19 @@ while read -r local_ref local_oid remote_ref remote_oid; do
     [ "$local_oid" = "$zero_oid" ] && continue
 
     if [ "$scanned_tree" -eq 0 ]; then
-        run_scan --no-commits
+        run_privacy_scan --no-commits
+        run_docs_check
         scanned_tree=1
     fi
 
     if [ "$remote_oid" = "$zero_oid" ]; then
-        run_scan --no-tree --range "$local_oid"
+        run_privacy_scan --no-tree --range "$local_oid"
     else
-        run_scan --no-tree --range "${remote_oid}..${local_oid}"
+        run_privacy_scan --no-tree --range "${remote_oid}..${local_oid}"
     fi
 done
 
 if [ "$scanned_tree" -eq 0 ]; then
-    run_scan
+    run_privacy_scan
+    run_docs_check
 fi

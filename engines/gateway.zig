@@ -2,9 +2,10 @@
 //! Hosts all configured model families behind a single HTTP/1.1 + SSE port:
 //!   - `Qwen4-35B-A3B` (`engines/qwen4/`: continuous batching, Host-PLE, MTP/DFlash2, PrefixStateCache, SSE reasoning + tools)
 //!   - `inkling-2-mini` (`engines/inkling/`: 1M context, Q4/Q8/BF16 KV, DSpark, SSE reasoning + tools, `/tokenize`)
-//!   - `stable-audio-3-medium`, `stable-audio-3-sm-music`, `yue2-rs-ftw-4.6b` (`engines/audio/`: LoRA/DoRA, async/sync WAV jobs)
+//!   - `stable-audio-3-medium`, `stable-audio-3-sm-music`, `yue2-rs-ftw-4.6b`, `ace-music-v1-flash` (`engines/audio/`: LoRA/DoRA, async/sync WAV jobs)
 //!   - `jevos-v4` (`engines/jev/`: single-pass zero-generation `POST /v1/systemone` typed decisions + `PromptTree` + state snapshots)
 //!   - `clef-flash` (`engines/clef/`: single-pass 32L Qwen3_5 GDN+FullAttn + `JointSchemaHead` `POST /v1/systemone` joint decisions)
+//!   - `parakeet-tdt-0.6b-v3`, `whisper-large-v3-turbo` (`engines/speech/`: `AVAssetReader` + Metal 4.0 ASR & `TitaNet-Large` diarization)
 const std = @import("std");
 const qwen4 = @import("qwen4/src/main.zig");
 const ink_engine = @import("inkling/src/engine.zig");

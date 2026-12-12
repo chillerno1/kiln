@@ -10,12 +10,14 @@ const clef_cli = @import("../engines/clef/src/main.zig");
 const speech_cli = @import("../engines/speech/src/main.zig");
 
 const privacy_cli = @import("privacy_cli.zig");
+const docs_cli = @import("docs_cli.zig");
 
 const Command = enum {
     info,
     @"bench-hw",
     kb,
     @"check-privacy",
+    @"check-docs",
     serve,
     qwen4,
     inkling,
@@ -36,12 +38,15 @@ const help_text =
     \\                 <query...> [--all] [--limit 10] [--kb-dir ./kb]
     \\  check-privacy  Scan tracked files and git commit history for local paths, hostnames, secrets, and non-noreply authors
     \\                 [--range A..B] [--no-tree] [--no-commits] [--repo DIR]
+    \\  check-docs     Verify markdown links, engine/model doc parity, and CLI command/flag accuracy
+    \\                 [--repo DIR]
     \\  serve          Start the unified multi-modal HTTP/1.1 + SSE server hosting all configured models on one port
     \\             [--host 127.0.0.1] [--port 8090] [--memory-cap-mib N]
     \\             [--qwen4-model DIR] [--qwen4-draft-model DIR] [--qwen4-spec off|mtp|dflash2] [--qwen4-kv bf16|q8|q4]
     \\             [--qwen4-ctx 262144] [--qwen4-max-batch 8] [--qwen4-prefix-cache 16]
     \\             [--qwen4-prefill-mode int8|bf16] [--qwen4-prefill-chunk 4096]
-    \\             [--qwen4-temperature 0.6] [--qwen4-top-p 0.95] [--qwen4-top-k 20]
+    \\             [--qwen4-temperature 1.0] [--qwen4-top-p 0.95] [--qwen4-top-k 20]
+    \\             [--qwen4-presence-penalty 0.0] [--qwen4-effort off|low|medium|high]
     \\             [--inkling-model DIR] [--inkling-kv q4|q8|bf16] [--inkling-ctx 1048576]
     \\             [--audio-models-dir DIR] [--yue2-dir DIR] [--acemusic-dir DIR] [--loras-dir DIR]
     \\             [--codec-precision fast|fp32] [--yue2-quant auto|bf16|q8_0]
@@ -100,6 +105,12 @@ fn run(init: std.process.Init) !void {
             const ok = try privacy_cli.runCli(arena, io, args[2..], out);
             try out.flush();
             if (!ok) return error.PrivacyViolationFound;
+            return;
+        },
+        .@"check-docs" => {
+            const ok = try docs_cli.runCli(arena, io, args[2..], out);
+            try out.flush();
+            if (!ok) return error.DocsCheckFailed;
             return;
         },
         else => {},

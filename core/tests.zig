@@ -519,3 +519,69 @@ test "3-gram CopyIndex & CopyPolicy context-copy drafting and zero-PII privacy s
     try std.testing.expect(!kiln.privacy.isAllowedCommitEmail("noreply@github.com", false));
     try std.testing.expect(!kiln.privacy.isAllowedCommitEmail("dev@example.com", false));
 }
+
+test "Documentation integrity scanner (check-docs) validates links, registry parity, and CLI flags" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // 1. Valid links, external URLs, anchors, and links inside fenced code blocks pass cleanly
+    var ok_links: std.ArrayList(kiln.docs.Finding) = .empty;
+    const good_md =
+        \\Read [THEORY](./THEORY.md#section-1), [engines](./engines/README.md), and [MIT](./LICENSE).
+        \\External [Zig](https://ziglang.org/) and [badge](https://img.shields.io/badge/KB-803_(CC0)-blue) are ignored.
+        \\```md
+        \\Ignored inside fence: [missing](./does/not/exist.md)
+        \\```
+        \\
+    ;
+    const checked_links = try kiln.docs.scanMarkdownLinks(arena, std.testing.io, ".", "README.md", good_md, &ok_links);
+    try std.testing.expectEqual(@as(usize, 3), checked_links);
+    try std.testing.expectEqual(@as(usize, 0), ok_links.items.len);
+
+    // 2. Broken relative link is caught with line number
+    var bad_links: std.ArrayList(kiln.docs.Finding) = .empty;
+    const broken_md = "See [gone](./assets/does-not-exist.svg#frag) for details.\n";
+    _ = try kiln.docs.scanMarkdownLinks(arena, std.testing.io, ".", "README.md", broken_md, &bad_links);
+    try std.testing.expectEqual(@as(usize, 1), bad_links.items.len);
+    try std.testing.expectEqual(kiln.docs.Rule.broken_link, bad_links.items[0].rule);
+
+    // 3. Missing model ID is caught by checkRequiredMentions
+    var missing_hits: std.ArrayList(kiln.docs.Finding) = .empty;
+    const incomplete_doc = "qwen4 inkling audio jev clef speech Qwen4-35B-A3B inkling-2-mini stable-audio-3-medium stable-audio-3-sm-music yue2-rs-ftw-4.6b jevos-v4 clef-flash parakeet-tdt-0.6b-v3 whisper-large-v3-turbo";
+    try kiln.docs.checkRequiredMentions(arena, "engines/README.md", incomplete_doc, false, &missing_hits);
+    try std.testing.expectEqual(@as(usize, 1), missing_hits.items.len);
+    try std.testing.expectEqual(kiln.docs.Rule.missing_model_doc, missing_hits.items[0].rule);
+    try std.testing.expect(std.mem.indexOf(u8, missing_hits.items[0].detail, "ace-music-v1-flash") != null);
+
+    // 4. Valid kiln CLI invocations pass; unknown flags & unknown subcommands are caught
+    var cli_ok: std.ArrayList(kiln.docs.Finding) = .empty;
+    const good_cli_md =
+        \\```sh
+        \\./zig-out/bin/kiln serve \
+        \\  --host 127.0.0.1 --port 8090 \
+        \\  --acemusic-dir /path/to/ACE-Music-V1-Flash \
+        \\  --speech-models-dir /path/to/speech-models
+        \\./zig-out/bin/kiln audio serve --models-dir /path/to/sa3 --acemusic-dir /path/to/ace --codec-precision fast
+        \\./zig-out/bin/kiln check-docs
+        \\```
+        \\
+    ;
+    const n_ok = try kiln.docs.scanKilnCommandsInMarkdown(arena, "README.md", good_cli_md, &cli_ok);
+    try std.testing.expectEqual(@as(usize, 3), n_ok);
+    try std.testing.expectEqual(@as(usize, 0), cli_ok.items.len);
+
+    var cli_bad: std.ArrayList(kiln.docs.Finding) = .empty;
+    const bad_cli_md =
+        \\```sh
+        \\./zig-out/bin/kiln serve --nonexistent-flag 123
+        \\./zig-out/bin/kiln audio bogus-sub --models-dir /tmp
+        \\```
+        \\
+    ;
+    _ = try kiln.docs.scanKilnCommandsInMarkdown(arena, "README.md", bad_cli_md, &cli_bad);
+    try std.testing.expectEqual(@as(usize, 2), cli_bad.items.len);
+    try std.testing.expectEqual(kiln.docs.Rule.unknown_cli_flag, cli_bad.items[0].rule);
+    try std.testing.expectEqual(kiln.docs.Rule.unknown_cli_command, cli_bad.items[1].rule);
+}

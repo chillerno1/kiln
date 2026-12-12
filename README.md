@@ -1,105 +1,100 @@
-<div align="center">
-
-# `kiln`
-
-**Zero-dependency Zig `0.17.1` + Metal 4.0 (NAX) multi-modal local inference & kernel optimization monorepo for Apple Silicon.**
+# kiln
 
 [![Zig 0.17.1](https://img.shields.io/badge/Zig-0.17.1-f7a41d?logo=zig&logoColor=white)](https://ziglang.org/)
-[![Metal 4.0 NAX](https://img.shields.io/badge/Metal-4.0_NAX-0ea5e9?logo=apple&logoColor=white)](./THEORY.md)
-[![Apple Silicon UMA](https://img.shields.io/badge/Platform-Apple_Silicon_arm64-10b981?logo=apple&logoColor=white)](./THEORY.md)
-[![Knowledge Base](https://img.shields.io/badge/Optimization_KB-803_Cards_(CC0)-8b5cf6)](./kb/SKILL.md)
+[![Metal 4.0](https://img.shields.io/badge/Metal-4.0_NAX-0ea5e9?logo=apple&logoColor=white)](./THEORY.md)
+[![Apple Silicon](https://img.shields.io/badge/Platform-Apple_Silicon_arm64-10b981?logo=apple&logoColor=white)](./THEORY.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 
-*One stripped native binary. Zero Python. Static single-command-buffer Metal 4.0 forward graphs across hybrid MoE LLMs, 1M-context coding engines, zero-generation typed decision models, rectified-flow audio diffusion, and 3-tower lyrics-to-song.*
+`kiln` is my personal local inference stack for Apple Silicon. It brings together custom Zig `0.17.1` and Metal 4.0 engines—plus the kernel optimizations I've built along the way—for the models I actually run locally every day: chat and coding LLMs, music and audio generation, speech transcription with speaker diarization, and low-latency typed decision models.
 
-</div>
+Everything compiles into one native binary with precompiled Metal 4.0 shader libraries and no Python runtime dependencies.
 
-![kiln Multi-Modal Metal 4.0 NAX Benchmarks](./assets/hero-benchmarks.svg)
+## Approach
 
----
+Most general-purpose local runtimes pay a noticeable tax in per-op dispatch overhead, graph scheduling, and memory traffic because they have to stay generic. Since `kiln` only needs to serve the specific models in my stack, each model family gets its own static, single-command-buffer Metal forward pass and model-tailored kernel optimizations.
 
-## Why `kiln`?
+At the same time, the shared systems plumbing lives once in `core/`:
 
-Machine-tuned local engines beat generic tensor-graph runtimes by **`1.45×–2.25×` throughput** and **`21×` warm startup** because each model's forward pass is compiled as a **static, zero-malloc, single-`MTLCommandBuffer` schedule** with model-specific fused Metal 4.0 NAX kernels.
+- A single Objective-C / C Metal 4.0 runtime with static pipeline occupancy checks and reusable NAX `matmul2d` templates (`shaders/include/`).
+- Zero-copy 16 KiB page-aligned `mmap` weight loaders (`KILNW001`, `.safetensors`, `.gguf`) with access-pattern `madvise` hints.
+- Shared paged/ring KV accounting, speculative drafting controllers, and UMA memory residency helpers.
+- Single-port multi-modal HTTP/SSE serving (`kiln serve`) alongside 1:1 per-engine CLI and server subcommands.
+- Hardware roofline probes (`kiln bench-hw`), order-swapped paired benchmarking, an embedded optimization knowledge base (`kiln kb`), and pre-push privacy/docs gates (`kiln check-privacy`, `kiln check-docs`).
 
-`kiln` standardizes the **80% of systems infrastructure** shared across every engine—the unified Metal 4.0 C/Obj-C runtime, `mpp::tensor_ops::matmul2d` cooperative-tensor headers, 16 KiB page-aligned zero-copy `mmap` containers (`KILNW001`), `madvise`-tuned host tables, paged/ring KV schedulers, speculative depth/governor controllers, single-port multi-modal HTTP/SSE serving, paired `A-B-B-A` non-zero-flush benchmarking, and an embedded 803-card optimization knowledge base—without interposing a graph interpreter on the hot path.
+![kiln Architecture](./assets/architecture.svg)
 
-![kiln Monorepo Architecture](./assets/architecture.svg)
+## Models in the Stack
 
----
+All numbers below are warm medians measured with Metal GPU timestamps on an **Apple M5 Ultra** (64-core GPU, `256 GiB` unified memory, `882.5 GB/s` non-zero copy bandwidth, `157.9 TOP/s` INT8 NAX). Detailed roofline derivations and kernel notes live in [`THEORY.md`](./THEORY.md), [`engines/audio/THEORY.md`](./engines/audio/THEORY.md), and [`engines/speech/THEORY.md`](./engines/speech/THEORY.md).
 
-## Production Models & Measured Performance (`Apple M5 Ultra`, 64-Core GPU)
+### Chat & Coding LLMs
 
-All timings are serialized warm medians using Metal hardware GPU timestamps (`GPUEndTime - GPUStartTime`) on a 64-core **Apple M5 Ultra** (`256 GiB` unified memory, `882.5 GB/s` uncompressed streaming copy, `157.9 TOP/s` INT8 NAX).
+OpenAI-compatible `/v1/chat/completions` and `/v1/completions` with SSE streaming, reasoning output, and tool calls.
 
-### 1. Text, Reasoning & Coding Engines (`StreamEngine` · OpenAI HTTP/1.1 + SSE + Tools)
+| Engine / Model | Highlights | Measured M5 Ultra Numbers |
+|---|---|---|
+| `qwen4`<br>`Qwen4-35B-A3B` | Hybrid Gated DeltaNet + paged Sparse Attention, host-mapped PLE (`0 GiB` GPU VRAM), `W4A8`/`W8A8` INT8 NAX prefill, MTP & DFlash2 speculation, prefix cache, continuous batching; defaults to `low` effort and `T=1.0` | `175.2 tok/s` plain (`C=1`) · `249.3 tok/s` MTP · `394.6 tok/s` DFlash2 · `884.9 tok/s` @ `C=64` · `8,430` / `8,974 tok/s` 2K prefill (`Q8`/`BF16` KV) · `2.26 ms` cached TTFT · `20.41 GiB` @ `131K` `Q4` KV |
+| `inkling`<br>`inkling-2-mini` | 48-visit looped hybrid sliding-window + full causal attention, NVFP4/NAX MoE, adaptive DSpark block drafting, `/tokenize` | `311 ms` warm `mmap` startup · `94.0 tok/s` plain · `149.0 tok/s` DSpark code (`124.3 tok/s` prose) · `5,380 tok/s` 4K prefill · `24.32 GiB` total RAM @ `1M` context (`Q4` KV) |
 
-| Engine / Model | Workload | Baseline / Reference | **`kiln`** | Gain / Footprint |
-|---|---|---:|---:|---|
-| **`qwen4`**<br>`Qwen4-35B-A3B-oQ4e-mtp` | Plain Decode (`C=1`, `ctx=512`)<br>Built-in MTP (`--spec mtp`, `d=2`)<br>**DFlash2 Spec (`--spec dflash2`, `d=7`)**<br>Continuous Batch `C=16` / **`C=64`** (`Q4` KV)<br>**Prefill @ `2,048` Tokens (`Q8` / `BF16` KV)**<br>**Prefill @ `4,096` Tokens (`Q8` / `BF16` KV)**<br>Prefix Cache Hit (`1,800` tok TTFT)<br>`131K` Context Total GPU VRAM (`Q4` KV) | `56.9 tok/s` (`v0`)<br>—<br>—<br>`188.3 tok/s` (`v0`)<br>`2,956` / `4,415 tok/s` (`v0.1.0`)<br>`2,745` / `2,679 tok/s` (`v0.1.0`)<br>`557.4 ms` (cold)<br>— | **`175.2 tok/s`**<br>**`249.3 tok/s`**<br>**`394.6 tok/s`**<br>`774.9` / **`884.9 tok/s`**<br>**`8,430`** / **`8,974 tok/s`**<br>**`7,859`** / **`8,162 tok/s`**<br>**`2.26 ms`**<br>**`20.41 GiB`** | **3.08×** over `v0`<br>AL `2.55` (no external drafter)<br>**6.93×** over `v0` (AL `6.22`)<br>**4.12×** @ `C=16`<br>**2.85×** (`W4A8`/`W8A8` INT8 NAX + QKV NAX)<br>**2.86×–3.05×** (8:1 GQA Sparse NAX)<br>**246× faster TTFT**<br>`11.92 GiB` PLE in CPU `mmap` (`0 GiB` VRAM) |
-| **`inkling`**<br>`Inkling-2-Mini-oQ4e-mtp` | Warm Startup (`15.14 GiB` zero-copy `mmap`)<br>Prefill @ `4,096` Tokens (`BF16` KV)<br>Plain Decode `L=1` (`d=0`, no spec)<br>**Structured Code + DSpark (`auto`)**<br>Prose / Thinking + DSpark (`auto`)<br>**`1,048,576` (`1M`) Context Total RAM (`Q4` KV)** | `6,600 ms` (`oMLX 0.8.3`)<br>`3,670.6 tok/s` (`oMLX`)<br>`60.8 tok/s` (`oMLX`)<br>`102.3 tok/s` (`oMLX`)<br>`~85.0 tok/s` (`oMLX`)<br>— | **`311.2 ms`**<br>**`5,379.7 tok/s`**<br>**`94.0 tok/s`**<br>**`149.0 tok/s`**<br>**`124.3 tok/s`**<br>**`24.32 GiB`** | **21.2× faster startup**<br>**+46.6%** over `oMLX 0.8.3`<br>**+54.7%** over `oMLX 0.8.3`<br>**+45.7%** (`200/200` bit-exact)<br>**+46.2%** over `oMLX 0.8.3`<br>`40` ring visits + `8` full visits (`0` swap) |
+### Audio & Music Generation
 
-### 2. Multi-Model Audio Generation (`StepJobBackend` · Async `202` Jobs + SSE + Sync WAV)
+Async `202` jobs with SSE progress and cancellation, or `?sync=true` direct WAV streaming (`/v1/audio/*`, `/v1/jobs`, `/v1/loras`).
 
-| Model (`engines/audio`) | Workload | Reference / Baseline | **`kiln`** | Realtime / Speedup |
-|---|---|---:|---:|---|
-| **`stable-audio-3-medium`**<br>`44.1 kHz` Stereo (`T5Gemma` + `1.4B` DiT + `SAME-L`) | **5s Text-to-Audio** (`8` steps)<br>**30s Text-to-Audio** (`8` steps)<br>**120s Text-to-Audio** (`8` steps)<br>**15s Audio-to-Audio** (+ byte-exact inpainting & LoRA/DoRA) | `295.9 ms` (`MLX 0.32.5`)<br>`547.0 ms` (`MLX 0.32.5`)<br>`1,473.1 ms` (`MLX 0.32.5`)<br>`476.3 ms` (`MLX 0.32.5`) | **`140.1 ms`**<br>**`369.8 ms`**<br>**`1,153.3 ms`**<br>**`320.2 ms`** | **`35.7×` RT** (**2.11×** vs MLX)<br>**`81.1×` RT** (**1.48×** vs MLX)<br>**`104.0×` RT** (**1.28×** vs MLX)<br>**`46.8×` RT** (**1.49×** vs MLX) |
-| **`stable-audio-3-sm-music`** | Fast `44.1 kHz` Music T2A + Native LoRA & DoRA Adapters | Resident MLX | **Sub-100ms short clips** | Shares `T5Gemma` & LRU budget |
-| **`yue2-rs-ftw-4.6b`**<br>`48 kHz` Stereo Lyrics-to-Song (`38L` AR + `38L` Flow + Stereo VAE) | **30s Full CoT** (`Q8_0` AR + `fast` VAE)<br>**30s CoT Off** (`48` Flow steps)<br>**30s Draft** (`CoT off`, `24` Flow steps)<br>**AR 3-Stream CFG Decode** (`1,500` KV rows) | `20.10 s` (`BF16/fp32`)<br>`13.50 s` (`BF16/fp32`)<br>—<br>`84.3 tok/s` (`BF16 v0`) | **`10.49 s`**<br>**`6.09 s`**<br>**`5.03 s`**<br>**`197.3 tok/s`** | **`2.86×` RT** (**1.92×** speedup)<br>**`4.92×` RT** (**2.22×** speedup)<br>**`5.97×` RT** (`6.70 GiB` 3-tower cache)<br>Up to **`1,082 GB/s`** split-plane `Q8_0` |
+| Engine / Model | Highlights | Measured M5 Ultra Numbers |
+|---|---|---|
+| `audio`<br>`stable-audio-3-medium` | `44.1 kHz` stereo text-to-audio, audio-to-audio, byte-exact outside-mask inpainting, runtime `.safetensors` LoRA & DoRA adapters | `140 ms` for `5 s` (`35.7×` RT) · `370 ms` for `30 s` (`81.1×` RT) · `1.15 s` for `120 s` (`104.0×` RT) |
+| `audio`<br>`stable-audio-3-sm-music` | Lightweight `44.1 kHz` music generation with LoRA & DoRA support, sharing `T5Gemma` and LRU memory budget | Sub-100 ms short clips |
+| `audio`<br>`yue2-rs-ftw-4.6b` | `48 kHz` stereo lyrics-to-song (`BF16` and split-plane `Q8_0` AR + Sound Flow + tiled SnakeBeta VAE) | `5.03 s` (`5.97×` RT) draft · `6.09 s` (`4.92×` RT) `cot=off` · `10.49 s` (`2.86×` RT) `cot=full` for `30 s` · `197.3 tok/s` AR |
+| `audio`<br>`ace-music-v1-flash` | `48 kHz` stereo text/lyrics-to-song: 32-visit `Q8_0` looped Qwen3.5 LM + 5-layer DSpark drafter + split-KV attention + 2.0B DiT + single-pass ConvNeXt vocoder | `1.71 s` (`10 s`, `cot=off`) · `3.70 s` (`30 s`, `cot=off`, `8.10×` RT) · `25.06 s` (`210 s`, `cot=off`, `8.37×` RT) · `28.19 s` for a full `3.5`-min `cot=full` song (`7.42×` RT, `3.14×` speedup) · `405–417` music tok/s flat |
 
-### 3. Typed Zero-Generation Decision Engines (`POST /v1/systemone` · `noul` / `choice` / `score`)
+### Typed Decision Models
 
-| Engine / Model | Workload | Reference / Baseline | **`kiln`** | Fidelity / Footprint |
-|---|---|---:|---:|---|
-| **`jev`**<br>`jevos-v4-q8_0.gguf` (`882M`, `17L` Llama GQA) | **7-Leaf Multi-Question** (`noul` + 3-way `choice` + 4-level PAVA `score`, `PromptTree` + state snapshot) | `28–130 ms` (CPU INT8) | **`6.58 ms`** (`6.45 ms` GPU) | `|dP| = 0.0010` vs exact FP32 `Q8_0` · `~1.5 GiB` UMA |
-| **`clef`**<br>`Cloudflare/clef-flash` (`9B`, `32L` Qwen3.5 GDN+FullAttn + `JointSchemaHead`) | **Single-Question** (`152` tok)<br>**Joint Multi-Question** (`noul` + `choice` + `score`, `334` tok) | `38.8 ms` med (`H200`)<br>`122.4 ms` p95 (`H200`) | **`64.7 ms`** (`52.1 ms` GPU + `11.3 ms` AMX)<br>**`122.6 ms`** (`105.4 ms` GPU + `17.6 ms` AMX) | `|dP| < 0.002` vs exact FP32<br>`18.0 GiB` zero-copy `mmap` BF16 |
+Zero-generation single-pass classifiers for `noul`, `choice`, and calibrated `score` schemas over `POST /v1/systemone`.
 
-### 4. Speech Recognition & Neural Speaker Diarization (`/v1/speech/jobs` · `/v1/audio/transcriptions`)
+| Engine / Model | Highlights | Measured M5 Ultra Numbers |
+|---|---|---|
+| `jev`<br>`jevos-v4` | `882M` `Q8_0` GGUF Llama GQA backbone with `PromptTree` batching, PAVA calibration, and prefix state snapshots | `6.58 ms` (`6.45 ms` GPU) for a 7-leaf multi-question tree · `~1.5 GiB` UMA |
+| `clef`<br>`clef-flash` | `9B` 32-layer Qwen3.5 GDN+FullAttn backbone + `JointSchemaHead` (`Cloudflare/clef-flash`) | `64.7 ms` single-question (`152` tok) · `122.6 ms` joint multi-question (`334` tok) · `18.0 GiB` zero-copy `mmap` BF16 |
 
-| Engine / Model (`engines/speech`) | Workload | Reference / Baseline | **`kiln`** | Realtime / Fidelity |
-|---|---|---:|---:|---|
-| **`parakeet-tdt-0.6b-v3`**<br>`24L` RelPos FastConformer + `2L` LSTM + TDT Joint | **28s 2-Speaker AAC `.m4a` ASR-Only** (incl. `AVAssetReader` demux)<br>**28s Full Diarized** (`+ TitaNet-Large` `192-D` + Eigen-Gap Spectral)<br>**90-Min (`5,400 s`) Video Projection** (`W8A8` + Flash-NAX) | `~60 min` (`WhisperX + sherpa-onnx` CPU) | **`166.3 ms`** (`35.7 ms` GPU)<br>**`638.1 ms`**<br>**`2.93 s`** overlapped | **`168.4×` RT** (`784×` GPU)<br>**`43.9×` RT** · `2/2` spk · `0.0%` WER<br>**`1,844×` RT** (`32.3×` fused SRAM STFT+Mel) |
-| **`whisper-large-v3-turbo`**<br>`32L` Hoisted-`Q` NAX Flash-MHA + `4L` Hoisted Cross-KV | **28s 2-Speaker AAC `.m4a` ASR-Only**<br>**28s Full Diarized** (`+ TitaNet-Large` `192-D` + Eigen-Gap Spectral) | `WhisperX` CPU | **`882.3 ms`** (`797.1 ms` GPU)<br>**`1,327.7 ms`** | **`31.7×` RT**<br>**`21.1×` RT** · `2/2` spk · `0.0%` WER |
+### Speech Recognition & Speaker Diarization
 
----
+Zero-`ffmpeg` video/audio demux via `AVAssetReader` + `AudioToolbox`, fused SRAM STFT/Log-Mel, `TitaNet-Large` embeddings, and Eigen-Gap spectral diarization (`/v1/speech/jobs`, `/v1/audio/transcriptions`).
 
-## Numerical & Speculative Verification Gates
-
-Every release clears **`83/83` automated unit, live Metal 4.0 GPU kernel, and real-checkpoint parity tests** (`zig build test -Doptimize=ReleaseFast`):
-
-| Verification Gate | Verified Guarantee |
-|---|---|
-| **Static PSO Resource Gate (`PipelineInfo.checkGate`)** | Enforces 32-lane SIMD width, threadgroup occupancy, and SRAM limits at pipeline compile time |
-| **Lossless `200/200` Speculative Equivalence** | **`200/200` bit-exact token match** across `plain == MTP == DFlash2` (`qwen4`) and `d=0 == d=7 == auto` (`inkling`) + zero-bias Leviathan stochastic rejection (`verifyDraftToken`) |
-| **Long-Context Sparse/Quantized KV Needle** | Exact needle retrieval past sliding-window & `2,048`-token sparse-indexer boundaries across `BF16` / `Q8` / `Q4` KV modes |
-| **Audio Waveform & Adapter Parity** | `1.000000` `SAME-L` float cosine vs MLX, byte-exact outside-mask inpainting, `61.4–67.8 dB` fast SnakeBeta VAE SNR, `0.999993+` `Q8_0` vs `BF16` YuE2 logit cosine |
-
----
+| Engine / Model | Highlights | Measured M5 Ultra Numbers |
+|---|---|---|
+| `speech`<br>`parakeet-tdt-0.6b-v3` | 24L RelPos FastConformer + 2L LSTM + native TDT duration-skipping timestamps | `166.3 ms` ASR-only (`168.4×` RT) / `638.1 ms` diarized (`43.9×` RT) on 28s AAC · `2.93 s` projected for 90-min video (`1,844×` RT) |
+| `speech`<br>`whisper-large-v3-turbo` | 32L hoisted-`Q` NAX FlashAttention-2 encoder + 4L hoisted Cross-KV decoder | `882.3 ms` ASR-only (`31.7×` RT) / `1.33 s` diarized (`21.1×` RT) on 28s AAC |
 
 ## Quickstart
 
 ### Requirements
-- Apple Silicon Mac running **macOS `27+`** (`MTLGPUFamilyMetal4` / Xcode Metal Toolchain `xcrun metal`)
+
+- Apple Silicon Mac on **macOS `27+`** with Xcode's Metal Toolchain (`xcrun metal`, `MTLGPUFamilyMetal4`)
 - **Zig `0.17.1`**
 
-### 1. Build & Run Verification Suite
+### Build, Test & Hardware Probe
+
 ```sh
+# Build `kiln` and all 7 Metal 4.0 shader libraries
 zig build -Doptimize=ReleaseFast
 
-# Run core + all engine GPU kernel & server test suites
+# Run core + all engine unit, live Metal 4.0 GPU, and parity test suites
 zig build test -Doptimize=ReleaseFast --summary all
 
-# Inspect Metal 4.0 device, UMA working-set budget, PSO gates, and supported models
+# Inspect Metal 4.0 device, UMA budget, PSO gates, and supported models
 ./zig-out/bin/kiln info
 
-# Measure uncompressed hardware roofline (non-zero copy GB/s, FP16/BF16 NAX TFLOP/s, INT8 NAX TOP/s)
+# Measure live non-zero streaming copy bandwidth and FP16/BF16/INT8 NAX throughput
 ./zig-out/bin/kiln bench-hw --runs 5
 ```
 
-### 2. Serve Models (Unified Single-Port Gateway or Dedicated Per-Engine Ports)
+### Serve Models
 
-#### Option A — Unified Multi-Modal Gateway (`kiln serve`)
-Serve chat/reasoning/tool-calling LLMs and multi-model audio generation together behind **one** port:
+Model paths are always passed via CLI flags or `KILN_*` environment variables (never hardcoded).
+
+#### Unified Single-Port Gateway (`kiln serve`)
+
+Host any subset of models behind one HTTP/1.1 + SSE port:
 
 ```sh
 ./zig-out/bin/kiln serve \
@@ -108,6 +103,7 @@ Serve chat/reasoning/tool-calling LLMs and multi-model audio generation together
   --inkling-model /path/to/Inkling-2-Mini-oQ4e-mtp --inkling-kv q4 --inkling-ctx 1048576 \
   --audio-models-dir /path/to/sa3-mlx-models \
   --yue2-dir /path/to/YuE2-RS-FTW-4.6B \
+  --acemusic-dir /path/to/ACE-Music-V1-Flash \
   --loras-dir /path/to/sa3-loras \
   --codec-precision fast --yue2-quant q8_0 \
   --jev-model /path/to/jevos-v4 \
@@ -115,85 +111,90 @@ Serve chat/reasoning/tool-calling LLMs and multi-model audio generation together
   --speech on --speech-models-dir /path/to/speech-models
 ```
 
-#### Option B — Dedicated Per-Engine Ports & CLI Subcommands (`kiln <qwen4|inkling|audio|jev|clef|speech>`)
+#### Dedicated Per-Engine Commands
+
+Each engine also has its own CLI subcommand (`kiln <qwen4|inkling|audio|jev|clef|speech>`):
+
 ```sh
-# Inkling 2 Mini — 1M context Q4 KV OpenAI HTTP/1.1 + SSE server
+# Inkling 2 Mini — 1M context Q4 KV OpenAI server
 ./zig-out/bin/kiln inkling serve \
   --model /path/to/Inkling-2-Mini-oQ4e-mtp \
   --host 127.0.0.1 --port 8080 --ctx 1048576 --kv q4
 
-# Qwen4-35B-A3B — 256K context Q8 KV + DFlash2 + continuous batching + prefix cache
+# Qwen4-35B-A3B — Q8 KV + DFlash2 + continuous batching + prefix cache
 ./zig-out/bin/kiln qwen4 serve \
   --model /path/to/Qwen4-35B-A3B-oQ4e-mtp \
   --host 127.0.0.1 --port 8081 --max-batch 8 --ctx 262144 --kv-mode q8 --spec dflash2 --prefix-cache 16
 
-# Multi-Model Audio — Stable Audio 3 Medium/Small + LoRA/DoRA + YuE2-RS-FTW-4.6B
+# Audio — Stable Audio 3, YuE2-RS-FTW-4.6B, and ACE-Music-V1-Flash
 ./zig-out/bin/kiln audio serve \
-  --models-dir /path/to/sa3-mlx-models --yue2-dir /path/to/YuE2-RS-FTW-4.6B --loras-dir /path/to/sa3-loras \
+  --models-dir /path/to/sa3-mlx-models \
+  --yue2-dir /path/to/YuE2-RS-FTW-4.6B \
+  --acemusic-dir /path/to/ACE-Music-V1-Flash \
+  --loras-dir /path/to/sa3-loras \
   --host 127.0.0.1 --port 8082 --codec-precision fast --yue2-quant q8_0
 
-# Jevos — Zero-generation typed decision server (POST /v1/systemone: noul, choice, score)
-./zig-out/bin/kiln jev serve \
-  --model /path/to/jevos-v4 \
-  --host 127.0.0.1 --port 8083 --ctx 8192 --state-cache 16
+# Jevos & Clef — /v1/systemone typed decision servers
+./zig-out/bin/kiln jev serve --model /path/to/jevos-v4 --host 127.0.0.1 --port 8017 --ctx 8192 --state-cache 16
+./zig-out/bin/kiln clef serve --model /path/to/clef-flash --host 127.0.0.1 --port 8018 --ctx 8192
 
-# Cloudflare Clef-Flash — Joint-schema typed decision server (POST /v1/systemone: clef-flash, Cloudflare/clef-flash)
-./zig-out/bin/kiln clef serve \
-  --model /path/to/clef-flash \
-  --host 127.0.0.1 --port 8084 --ctx 8192
-
-# Speech ASR & Neural Diarization — Video/Audio -> Diarized Transcript (CLI or HTTP/SSE server)
+# Speech — CLI transcription + diarization, or dedicated HTTP/SSE server
 ./zig-out/bin/kiln speech transcribe /path/to/video.mp4 \
   --models-dir /path/to/speech-models --model parakeet-tdt-0.6b-v3 --format speakers_txt
+./zig-out/bin/kiln speech serve --models-dir /path/to/speech-models --host 127.0.0.1 --port 8083
 ```
 
-### 3. Query the Embedded Optimization Knowledge Base (`kiln kb`)
-`kiln` embeds **803 empirical inference optimization cards**—first-party Apple Silicon Metal 4.0 NAX cards ([`kb/metal4-nax/`](./kb/metal4-nax/)), a consolidated dead-end firewall ([`kb/TRAPS.md`](./kb/TRAPS.md)), and the CC0 [`lxe/inference-optimization`](https://github.com/lxe/inference-optimization) corpus automatically classified by Apple Silicon Unified Memory applicability (`NATIVE-METAL4`, `TIER-A (1:1)`, `TIER-B (MSL/NAX)`, with `TIER-C` PCIe/SASS noise hidden by default):
+### Optimization Notes & Repository Checks
+
+`kiln` embeds 803 empirical optimization cards—native Apple Silicon Metal 4.0 cards ([`kb/metal4-nax/`](./kb/metal4-nax/)), a dead-end trap list ([`kb/TRAPS.md`](./kb/TRAPS.md)), and the CC0 [`lxe/inference-optimization`](https://github.com/lxe/inference-optimization) corpus filtered for Apple Silicon UMA:
 
 ```sh
 ./zig-out/bin/kiln kb "nax speculative moe" --limit 6
 ./zig-out/bin/kiln kb "gdn rollback"
 ```
 
----
+Enable the repo pre-push hook once per clone, or run the privacy and documentation checks directly:
+
+```sh
+git config core.hooksPath tools/hooks
+./zig-out/bin/kiln check-privacy
+./zig-out/bin/kiln check-docs
+```
 
 ## Repository Layout
 
 ```text
 kiln/
-├── assets/                         # Dark-mode benchmark & system architecture SVG diagrams
-├── build.zig & build_support.zig   # Unified build for `kiln`, 7 Metal 4.0 `.metallib` targets, and 7 test suites
-├── kiln.zig & main.zig             # Workspace module & CLI (`info | bench-hw | kb | check-privacy | serve | qwen4 | inkling | audio | jev | clef | speech`)
+├── assets/                   # Architecture & benchmark SVG diagrams
+├── build.zig                 # Unified build for `kiln`, 7 `.metallib` targets, tests, check-privacy & check-docs
+├── main.zig & kiln.zig       # CLI & workspace module entrypoints
 ├── core/
-│   ├── metal/                      # Unified Obj-C Metal 4.0 bridge (C psoTable), MetalCtx, BufferSlice, PSO gate, NAX gemm
-│   ├── weights/                    # POSIX mmap + madvise hints, 16KiB-aligned `KILNW001` container, SafetensorsView, GgufFile v3
-│   ├── decode/                     # Censored-survival DepthController (VL1 verify masking), ratio-of-sums SpecGovernor, Sampler
-│   ├── kv/                         # PagedKvScheduler (BF16 / Q8 / Q4 / K8V4 accounting & conservative admission)
-│   ├── serve/                      # StreamEngine & StepJobBackend contracts, global UMA ResidencyManager, probe HTTP server
-│   └── harness/                    # Non-zero uncompressed `bench-hw`, order-swapped `pairedAbba`, `kiln kb` UMA tier search
-├── shaders/
-│   ├── kiln.metal                  # Core precompiled Metal 4.0 shader library
-│   └── include/                    # Header-only Metal 4.0 NAX templates (matmul2d, skinny GEMV, RMSNorm, 64-bit Argmax)
+│   ├── metal/                # Metal 4.0 Obj-C/C runtime, BufferSlice, PSO gate, NAX GEMM
+│   ├── weights/              # mmap + madvise, KILNW001 container, SafetensorsView, GGUF v3
+│   ├── decode/               # Speculative DepthController, SpecGovernor, Sampler
+│   ├── kv/                   # PagedKvScheduler (BF16 / Q8 / Q4 / K8V4)
+│   ├── serve/                # StreamEngine & StepJobBackend contracts, UMA ResidencyManager
+│   └── harness/              # bench-hw, pairedAbba timer, kb search, check-privacy, check-docs
+├── shaders/                  # Core Metal 4.0 library + shared NAX / reduction headers
 ├── engines/
-│   ├── gateway.zig                 # Unified single-port HTTP/1.1 + SSE multi-modal gateway
-│   ├── qwen4/                      # Qwen4-35B-A3B (WY GDN + paged QSA + Host-PLE + 256E NAX MoE + MTP + DFlash2)
-│   ├── inkling/                    # Inkling 2 Mini (48-visit hybrid SWA + strip convs + NVFP4/NAX MoE + DSpark)
-│   ├── audio/                      # Stable Audio 3 Medium/Small + LoRA/DoRA + YuE2-RS-FTW-4.6B + JobRunner
-│   ├── jev/                        # Jevos (`jevos-v4`) single-pass `POST /v1/systemone` decision engine + PromptTree + PAVA
-│   ├── clef/                       # Cloudflare Clef (`clef-flash`) 32L Qwen3.5 GDN+FullAttn + `JointSchemaHead` `/v1/systemone` engine
-│   └── speech/                     # Parakeet-TDT-0.6B-v3 & Whisper-Turbo ASR + TitaNet-Large Eigen-Gap Diarizer + AVAssetReader
-└── kb/
-    ├── SKILL.md & TRAPS.md         # Physics-first roofline optimization playbook & <=30-entry trap firewall
-    ├── metal4-nax/                 # Native Apple Silicon Metal 4.0 NAX technique cards
-    └── upstream/                   # Vendored CC0 `lxe/inference-optimization` corpus
+│   ├── gateway.zig           # Single-port multi-modal HTTP/1.1 + SSE router
+│   ├── qwen4/                # Qwen4-35B-A3B
+│   ├── inkling/              # Inkling 2 Mini
+│   ├── audio/                # Stable Audio 3 Medium/Small, YuE2-RS-FTW-4.6B, ACE-Music-V1-Flash
+│   ├── jev/                  # Jevos (jevos-v4) /v1/systemone decision engine
+│   ├── clef/                 # Cloudflare Clef (clef-flash) /v1/systemone decision engine
+│   └── speech/               # Parakeet-TDT-0.6B-v3, Whisper-Turbo, TitaNet-Large diarization
+├── kb/                       # Optimization playbook (SKILL.md), trap firewall (TRAPS.md), 803 cards
+└── tools/
+    ├── hooks/pre-push        # Pre-push gate running `check-privacy` and `check-docs`
+    └── qwen4_hillclimb/      # Local-trace QLoRA & selective oQ8 merge toolkit
 ```
 
----
+## Further Reading & License
 
-## Documentation & License
-
-- Roofline derivations & unified-memory accounting: [`THEORY.md`](./THEORY.md)
-- Adding new model engines (`StreamEngine` / `StepJobBackend`): [`engines/README.md`](./engines/README.md)
-- Kernel optimization playbook & verification gates: [`kb/SKILL.md`](./kb/SKILL.md) & [`kb/TRAPS.md`](./kb/TRAPS.md)
-- Contributing & security policy: [`CONTRIBUTING.md`](./CONTRIBUTING.md) · [`SECURITY.md`](./SECURITY.md) · [`CHANGELOG.md`](./CHANGELOG.md)
-- License: [MIT](./LICENSE) (`kiln` code & shaders); [CC0 1.0](./kb/upstream/LICENSE) (`kb/upstream/` corpus; see [`kb/upstream/NOTICE.md`](./kb/upstream/NOTICE.md)).
+- Hardware rooflines & memory accounting: [`THEORY.md`](./THEORY.md)
+- Engine architecture & adding new model families: [`engines/README.md`](./engines/README.md)
+- Per-engine technical notes: [`engines/audio/THEORY.md`](./engines/audio/THEORY.md) · [`engines/speech/THEORY.md`](./engines/speech/THEORY.md)
+- Optimization workflow & trap firewall: [`kb/SKILL.md`](./kb/SKILL.md) · [`kb/TRAPS.md`](./kb/TRAPS.md)
+- Contributing, security, and changelog: [`CONTRIBUTING.md`](./CONTRIBUTING.md) · [`SECURITY.md`](./SECURITY.md) · [`CHANGELOG.md`](./CHANGELOG.md)
+- License: [MIT](./LICENSE) for `kiln` code and shaders; [CC0 1.0](./kb/upstream/LICENSE) for the vendored `kb/upstream/` corpus (see [`kb/upstream/NOTICE.md`](./kb/upstream/NOTICE.md)).

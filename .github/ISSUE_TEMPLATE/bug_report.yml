@@ -7,10 +7,13 @@ body:
     attributes:
       label: Component / Engine
       options:
-        - core (Metal 4.0 runtime / weights / KV / KB)
+        - core (Metal 4.0 runtime / weights / KV / KB / harness)
         - engines/qwen4 (Qwen4-35B-A3B)
         - engines/inkling (Inkling 2 Mini)
-        - engines/audio (Stable Audio 3 / YuE2)
+        - engines/audio (Stable Audio 3 / YuE2 / ACE-Music-V1-Flash)
+        - engines/jev (Jevos v4)
+        - engines/clef (Cloudflare Clef-Flash)
+        - engines/speech (Parakeet-TDT / Whisper-Turbo / TitaNet)
         - gateway (kiln serve)
     validations:
       required: true

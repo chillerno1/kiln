@@ -5,6 +5,8 @@ const dspark_mod = @import("dspark.zig");
 const tok_mod = @import("tokenizer.zig");
 const srv_mod = @import("server.zig");
 const st_mod = @import("safetensors.zig");
+pub const prefix_cache_mod = @import("prefix_cache.zig");
+pub const PrefixStateCache = prefix_cache_mod.PrefixStateCache;
 
 pub const Arch = specs.Arch;
 pub const QuantMode = specs.QuantMode;
@@ -802,10 +804,14 @@ pub const GenerateOptions = struct {
     stop_on_eos: bool = true,
     draft_depth_override: ??u32 = null,
     use_pruned_vocab_override: ?bool = null, // true = fast Q4 draft_lm_head, false = Q8 target lm_head
+    prefix_cache: ?*PrefixStateCache = null,
+    system_checkpoint_len: ?usize = null,
+    save_prefix_cache: bool = true,
 };
 
 pub const GenerateResult = struct {
     prompt_tokens: u32,
+    cached_tokens: u32 = 0,
     generated_tokens: u32,
     prefill_ms: f64,
     decode_ms: f64,
@@ -1998,7 +2004,7 @@ pub const Engine = struct {
         return c.ink_metal_commit_wait(self.ctx);
     }
 
-    fn finishPendingState(self: *Engine) void {
+    pub fn finishPendingState(self: *Engine) void {
         if (self.pending_keep_offset == 0 and self.pending_dspark_rows == 0) return;
         c.ink_metal_begin(self.ctx, 0);
         self.encodePendingRollback();
@@ -2291,20 +2297,70 @@ pub const Engine = struct {
     }
 
     pub fn prefillChunked(self: *Engine, prompt_ids: []const u32, use_dspark: bool, max_chunk: usize) !u32 {
-        if (prompt_ids.len == 0) return error.EmptyPrompt;
+        return self.prefillChunkedWithCache(prompt_ids, 0, use_dspark, max_chunk, null, null, null);
+    }
+
+    /// Chunked prefill supporting incremental continuation from a restored prefix (`start_offset > 0`),
+    /// optional mid-prefill system-prefix checkpointing (`checkpoint_pos`), and per-chunk cancellation/heartbeat.
+    pub fn prefillChunkedWithCache(
+        self: *Engine,
+        prompt_ids: []const u32,
+        start_offset: usize,
+        use_dspark: bool,
+        max_chunk: usize,
+        checkpoint_pos: ?usize,
+        cache_opt: ?*PrefixStateCache,
+        sink_opt: ?srv_mod.TokenSink,
+    ) !u32 {
+        if (prompt_ids.len == 0 or start_offset >= prompt_ids.len) return error.EmptyPrompt;
         const effective_chunk = @max(@as(usize, 1), @min(max_chunk, StateArena.max_batch));
-        self.resetState();
+        if (start_offset == 0) {
+            self.resetState();
+        } else {
+            std.debug.assert(self.seq_len == start_offset);
+        }
 
         const total = prompt_ids.len;
         const dspark_active = use_dspark and (self.weights.dspark != null);
         const ctx_keep_start: usize = if (total > Arch.dspark_window - 1) (total - (Arch.dspark_window - 1)) else 0;
 
-        var offset: usize = 0;
+        const eff_cp: ?usize = if (cache_opt != null) blk: {
+            if (checkpoint_pos) |cp| {
+                if (cp > start_offset and cp < total and cp >= 512) break :blk cp;
+            }
+            break :blk null;
+        } else null;
+        const cp_dspark_start: usize = if (eff_cp) |cp|
+            (if (cp > Arch.dspark_window - 1) (cp - (Arch.dspark_window - 1)) else 0)
+        else
+            total;
+
+        var offset: usize = start_offset;
         while (offset < total) {
-            const chunk_len = @min(effective_chunk, total - offset);
-            const is_last = (offset + chunk_len == total);
+            if (sink_opt) |sink| {
+                if (sink.isCancelled()) {
+                    self.finishPendingState();
+                    return error.ClientDisconnected;
+                }
+                sink.heartbeat() catch {
+                    self.finishPendingState();
+                    return error.ClientDisconnected;
+                };
+            }
+
+            var chunk_len: usize = @min(effective_chunk, total - offset);
+            if (eff_cp) |cp| {
+                if (offset < cp and offset + chunk_len > cp) {
+                    chunk_len = cp - offset;
+                }
+            }
             const chunk_end = offset + chunk_len;
-            const chunk_has_dspark_ctx = dspark_active and (chunk_end > ctx_keep_start);
+            const is_last = (chunk_end == total);
+            const is_cp = (eff_cp != null and chunk_end == eff_cp.?);
+
+            const need_final_dspark = dspark_active and (chunk_end > ctx_keep_start);
+            const need_cp_dspark = dspark_active and (eff_cp != null) and (offset < eff_cp.?) and (chunk_end > cp_dspark_start);
+            const chunk_has_dspark_ctx = need_final_dspark or need_cp_dspark;
 
             const tok_dst = self.arena.sliceMut(i32, self.arena.token_ids);
             for (prompt_ids[offset..chunk_end], 0..) |t, i| tok_dst[i] = @intCast(t);
@@ -2318,17 +2374,29 @@ pub const Engine = struct {
             });
 
             if (chunk_has_dspark_ctx) {
-                const skip_in_chunk: usize = if (offset < ctx_keep_start) (ctx_keep_start - offset) else 0;
+                const keep_start: usize = if (need_cp_dspark and need_final_dspark)
+                    @min(cp_dspark_start, ctx_keep_start)
+                else if (need_cp_dspark)
+                    cp_dspark_start
+                else
+                    ctx_keep_start;
+                const skip_in_chunk: usize = if (offset < keep_start) (keep_start - offset) else 0;
                 const cap_off = self.arena.dspark_captures.offset + skip_in_chunk * 4 * Arch.hidden_size * 2;
                 const n_ctx: u32 = @intCast(chunk_len - skip_in_chunk);
                 const base_pos: u32 = @intCast(offset + skip_in_chunk);
-                self.encodeDSparkContextAppend(cap_off, n_ctx, base_pos, is_last);
+                self.encodeDSparkContextAppend(cap_off, n_ctx, base_pos, is_last or is_cp);
             } else if (dspark_active) {
                 self.dspark_ctx_total = @intCast(chunk_end);
             }
 
             _ = c.ink_metal_commit_wait(self.ctx);
             offset = chunk_end;
+
+            if (is_cp) {
+                if (cache_opt) |cache| {
+                    cache.saveFromEngine(self, prompt_ids[0..offset], null, .system_checkpoint, dspark_active) catch {};
+                }
+            }
         }
 
         return self.arena.slice(u32, self.arena.out_tokens)[0];
@@ -2345,6 +2413,7 @@ pub const Engine = struct {
         if (opts.max_new_tokens == 0) {
             return .{
                 .prompt_tokens = @intCast(prompt_ids.len),
+                .cached_tokens = 0,
                 .generated_tokens = 0,
                 .prefill_ms = 0,
                 .decode_ms = 0,
@@ -2359,25 +2428,85 @@ pub const Engine = struct {
             };
         }
 
+        if (sink_opt) |sink| {
+            if (sink.isCancelled()) return error.ClientDisconnected;
+        }
+
         const fixed_depth: ?u32 = if (opts.draft_depth_override) |ov| ov else self.config.fixed_draft_depth;
         const use_fast_q4 = opts.use_pruned_vocab_override orelse self.config.use_fast_q4_draft_head;
         const dspark_enabled = (self.weights.dspark != null) and (fixed_depth == null or fixed_depth.? > 0);
         var controller = DepthController.init(fixed_depth, self.config.max_draft_depth);
 
         const t0 = monotonicNs();
-        var cur_tok = try self.prefill(prompt_ids, dspark_enabled);
+        var cached_tokens: usize = 0;
+        var cur_tok: u32 = 0;
+        var ran_prefill = false;
+
+        if (opts.prefix_cache) |cache| {
+            const rest = cache.restoreToEngine(self, prompt_ids, dspark_enabled);
+            cached_tokens = rest.matched_tokens;
+            if (rest.exact_next_token) |nt| {
+                cur_tok = nt;
+            } else {
+                cur_tok = try self.prefillChunkedWithCache(
+                    prompt_ids,
+                    cached_tokens,
+                    dspark_enabled,
+                    StateArena.max_batch,
+                    opts.system_checkpoint_len,
+                    if (opts.save_prefix_cache) cache else null,
+                    sink_opt,
+                );
+                ran_prefill = true;
+            }
+        } else {
+            cur_tok = try self.prefillChunkedWithCache(
+                prompt_ids,
+                0,
+                dspark_enabled,
+                StateArena.max_batch,
+                null,
+                null,
+                sink_opt,
+            );
+            ran_prefill = true;
+        }
+
         const t_after_prefill = monotonicNs();
         const prefill_ms = @as(f64, @floatFromInt(t_after_prefill - t0)) / 1e6;
 
+        const track_gen_for_cache = opts.save_prefix_cache and opts.prefix_cache != null;
+        var gen_history: std.ArrayList(u32) = .empty;
+        defer gen_history.deinit(self.allocator);
+
         var emitted: u32 = 0;
         var stopped_by_eos = false;
+        var cancelled = false;
 
         if (out_ids) |list| try list.append(self.allocator, cur_tok);
+        if (track_gen_for_cache) gen_history.append(self.allocator, cur_tok) catch {};
         emitted += 1;
+
+        var first_emit_err: ?anyerror = null;
         if (sink_opt) |sink| {
-            const keep = if (tok_opt) |t| try sink.emitToken(t, cur_tok) else true;
-            if (!keep and opts.stop_on_eos) stopped_by_eos = true;
+            if (tok_opt) |t| {
+                if (sink.emitToken(t, cur_tok)) |keep| {
+                    if (!keep and opts.stop_on_eos) stopped_by_eos = true;
+                } else |err| {
+                    first_emit_err = err;
+                }
+            }
         }
+
+        // Save prompt-end snapshot AFTER emitting token 0 (keeps TTFT low, and preserves the cache entry
+        // even if the client timed out right at token 0 so an immediate retry hits 100% cache!).
+        if (ran_prefill and opts.save_prefix_cache) {
+            if (opts.prefix_cache) |cache| {
+                cache.saveFromEngine(self, prompt_ids, cur_tok, .prompt_end, dspark_enabled) catch {};
+            }
+        }
+        if (first_emit_err) |err| return err;
+
         if (opts.stop_on_eos and (cur_tok == SpecialTokens.content_model_end_sampling or cur_tok == SpecialTokens.endoftext)) {
             stopped_by_eos = true;
         }
@@ -2388,6 +2517,13 @@ pub const Engine = struct {
 
         errdefer self.finishPendingState();
         while (!stopped_by_eos and emitted < opts.max_new_tokens) {
+            if (sink_opt) |sink| {
+                if (sink.isCancelled()) {
+                    cancelled = true;
+                    break;
+                }
+            }
+
             const remaining = opts.max_new_tokens - emitted;
             const req_depth: u32 = if (dspark_enabled) @min(controller.nextDepth(), remaining - 1) else 0;
 
@@ -2408,6 +2544,7 @@ pub const Engine = struct {
 
                 cur_tok = next_tok;
                 if (out_ids) |list| try list.append(self.allocator, cur_tok);
+                if (track_gen_for_cache) gen_history.append(self.allocator, cur_tok) catch {};
                 emitted += 1;
                 if (sink_opt) |sink| {
                     const keep = if (tok_opt) |t| try sink.emitToken(t, cur_tok) else true;
@@ -2464,6 +2601,7 @@ pub const Engine = struct {
                     if (t_pred == drafts[accepted]) {
                         accepted += 1;
                         if (out_ids) |list| try list.append(self.allocator, t_pred);
+                        if (track_gen_for_cache) gen_history.append(self.allocator, t_pred) catch {};
                         emitted += 1;
                         if (sink_opt) |sink| {
                             const keep = if (tok_opt) |t| try sink.emitToken(t, t_pred) else true;
@@ -2486,6 +2624,7 @@ pub const Engine = struct {
                     const bonus_tok = target_out[accepted];
                     cur_tok = bonus_tok;
                     if (out_ids) |list| try list.append(self.allocator, cur_tok);
+                    if (track_gen_for_cache) gen_history.append(self.allocator, cur_tok) catch {};
                     emitted += 1;
                     if (sink_opt) |sink| {
                         const keep = if (tok_opt) |t| try sink.emitToken(t, cur_tok) else true;
@@ -2506,10 +2645,33 @@ pub const Engine = struct {
         }
 
         self.finishPendingState();
+        if (cancelled) return error.ClientDisconnected;
+
+        // Save completion-end snapshot (without overwriting prompt_end or system_checkpoint)
+        // when at least 32 generated tokens were committed into the KV cache.
+        if (track_gen_for_cache and self.seq_len > prompt_ids.len) {
+            const fed_gen: usize = @as(usize, self.seq_len) - prompt_ids.len;
+            if (fed_gen >= 32 and fed_gen <= gen_history.items.len) {
+                if (opts.prefix_cache) |cache| {
+                    if (self.allocator.alloc(u32, prompt_ids.len + fed_gen)) |full_toks| {
+                        defer self.allocator.free(full_toks);
+                        @memcpy(full_toks[0..prompt_ids.len], prompt_ids);
+                        @memcpy(full_toks[prompt_ids.len..], gen_history.items[0..fed_gen]);
+                        const next_after: ?u32 = if (fed_gen < gen_history.items.len) gen_history.items[fed_gen] else null;
+                        cache.saveFromEngine(self, full_toks, next_after, .completion_end, dspark_enabled) catch {};
+                    } else |_| {}
+                }
+            }
+        }
+
         const t_end = monotonicNs();
         const decode_ms = @as(f64, @floatFromInt(t_end - t_decode_start)) / 1e6;
         const decode_tokens = if (emitted > 1) (emitted - 1) else 0;
-        const prefill_tps = if (prefill_ms > 0) (@as(f64, @floatFromInt(prompt_ids.len)) * 1000.0 / prefill_ms) else 0.0;
+        const uncached_tokens = prompt_ids.len - cached_tokens;
+        const prefill_tps = if (prefill_ms > 0 and uncached_tokens > 0)
+            (@as(f64, @floatFromInt(uncached_tokens)) * 1000.0 / prefill_ms)
+        else
+            0.0;
         const decode_tps = if (decode_ms > 0 and decode_tokens > 0)
             (@as(f64, @floatFromInt(decode_tokens)) * 1000.0 / decode_ms)
         else
@@ -2517,6 +2679,7 @@ pub const Engine = struct {
 
         return .{
             .prompt_tokens = @intCast(prompt_ids.len),
+            .cached_tokens = @intCast(cached_tokens),
             .generated_tokens = emitted,
             .prefill_ms = prefill_ms,
             .decode_ms = decode_ms,
@@ -2780,6 +2943,7 @@ pub const Engine = struct {
 pub const ServerEngineContext = struct {
     engine: *Engine,
     tok: *const Tokenizer,
+    prefix_cache: ?*PrefixStateCache = null,
 
     pub fn generateCallback(
         ctx_opt: ?*anyopaque,
@@ -2790,6 +2954,7 @@ pub const ServerEngineContext = struct {
         const self: *ServerEngineContext = @ptrCast(@alignCast(ctx_opt orelse return error.MissingEngine));
         var owned_ids: ?[]u32 = null;
         defer if (owned_ids) |ids| allocator.free(ids);
+        var system_checkpoint_len: ?usize = null;
 
         const prompt_ids: []const u32 = if (req.raw_prompt_tokens) |ids|
             ids
@@ -2798,17 +2963,52 @@ pub const ServerEngineContext = struct {
             owned_ids = enc;
             break :blk enc;
         } else blk: {
-            const prompt_text = try self.tok.formatChatPromptWithOptions(allocator, req.messages, .{
+            const fmt_opts = tok_mod.ChatFormatOptions{
                 .reasoning_effort = req.reasoning_effort,
                 .enable_thinking = req.enable_thinking,
                 .prefill_assistant_text = req.prefill_assistant_text,
                 .tools_declare_json = req.tools_declare_json,
-            });
+            };
+            const prompt_text = try self.tok.formatChatPromptWithOptions(allocator, req.messages, fmt_opts);
             defer allocator.free(prompt_text);
 
-            const enc = try self.tok.encode(allocator, prompt_text);
-            owned_ids = enc;
-            break :blk enc;
+            // Detect leading system/tool_declare/effort prefix boundary so concurrent workers
+            // sharing a large system prompt can snapshot & reuse that prefix on turn 1.
+            var sys_byte_len: usize = 0;
+            if (self.prefix_cache != null) {
+                var n_sys: usize = 0;
+                while (n_sys < req.messages.len and std.mem.eql(u8, req.messages[n_sys].role, "system")) : (n_sys += 1) {}
+                const has_tools = req.tools_declare_json != null and req.tools_declare_json.?.len > 0;
+                if ((n_sys > 0 or has_tools) and n_sys < req.messages.len) {
+                    var sys_opts = fmt_opts;
+                    sys_opts.prefill_assistant_text = false;
+                    if (self.tok.formatChatPromptWithOptions(allocator, req.messages[0..n_sys], sys_opts)) |sys_text| {
+                        defer allocator.free(sys_text);
+                        if (sys_text.len > 0 and sys_text.len < prompt_text.len and std.mem.startsWith(u8, prompt_text, sys_text)) {
+                            sys_byte_len = sys_text.len;
+                        }
+                    } else |_| {}
+                }
+            }
+
+            if (sys_byte_len > 0) {
+                var id_list: std.ArrayList(u32) = .empty;
+                errdefer id_list.deinit(allocator);
+                try id_list.ensureTotalCapacity(allocator, (prompt_text.len / 3) + 16);
+                try self.tok.encodeInto(allocator, prompt_text[0..sys_byte_len], &id_list);
+                const cp_len = id_list.items.len;
+                try self.tok.encodeInto(allocator, prompt_text[sys_byte_len..], &id_list);
+                const enc = try id_list.toOwnedSlice(allocator);
+                owned_ids = enc;
+                if (cp_len >= 512 and cp_len + 64 <= enc.len) {
+                    system_checkpoint_len = cp_len;
+                }
+                break :blk enc;
+            } else {
+                const enc = try self.tok.encode(allocator, prompt_text);
+                owned_ids = enc;
+                break :blk enc;
+            }
         };
 
         const avail_ctx: u32 = if (self.engine.arena.full_cap > prompt_ids.len)
@@ -2825,6 +3025,9 @@ pub const ServerEngineContext = struct {
             .{
                 .max_new_tokens = effective_max_new,
                 .stop_on_eos = true,
+                .prefix_cache = self.prefix_cache,
+                .system_checkpoint_len = system_checkpoint_len,
+                .save_prefix_cache = self.prefix_cache != null,
             },
             null,
             sink,
@@ -2833,6 +3036,7 @@ pub const ServerEngineContext = struct {
 
         return .{
             .prompt_tokens = res.prompt_tokens,
+            .cached_tokens = res.cached_tokens,
             .completion_tokens = res.generated_tokens,
             .prefill_tps = res.prefill_tps,
             .decode_tps = res.decode_tps,
@@ -2938,4 +3142,175 @@ test "consecutive adaptive plain steps append each DSpark capture before reuse" 
     for (&generated, ring_refs) |*row, ref| {
         try std.testing.expectEqualSlices(u16, row, eng.arena.slice(u16, ref)[0..row.len]);
     }
+}
+
+test "PrefixStateCache live Metal GPU parity: exact hit, multi-turn extension, system_checkpoint, and mid-prefill cancel" {
+    const env = struct {
+        extern "c" fn getenv(name: [*:0]const u8) ?[*:0]const u8;
+    };
+    const model_z = env.getenv("KILN_INKLING_MODEL_DIR") orelse env.getenv("INKMAX_MODEL_DIR") orelse return error.SkipZigTest;
+    var path: [4096]u8 = undefined;
+    const cache_file = try std.fmt.bufPrintSentinel(&path, "{s}/inkmax.weights", .{std.mem.span(model_z)}, 0);
+    if (!st_mod.fileExists(cache_file)) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    var eng = try Engine.init(allocator, std.fs.path.dirname(cache_file).?, .{
+        .max_context = 8192,
+        .kv_mode = .q4,
+        .load_dspark = true,
+    });
+    defer eng.deinit();
+
+    // Build deterministic synthetic prompts:
+    // - sys_prefix: 520 tokens (>= 512 so system_checkpoint triggers)
+    // - prompt_a:   sys_prefix (520) + user_a (80) = 600 tokens
+    // - prompt_a2:  prompt_a (600) + turn2 (40) = 640 tokens (multi-turn extension)
+    // - prompt_b:   sys_prefix (520) + user_b (90) = 610 tokens (sibling worker sharing system prefix)
+    var prompt_a: [600]u32 = undefined;
+    var prompt_a2: [640]u32 = undefined;
+    var prompt_b: [610]u32 = undefined;
+    for (0..520) |i| {
+        const tok: u32 = @intCast(200 + (i * 13) % 5000);
+        prompt_a[i] = tok;
+        prompt_a2[i] = tok;
+        prompt_b[i] = tok;
+    }
+    for (520..600) |i| {
+        const tok: u32 = @intCast(6000 + (i * 7) % 3000);
+        prompt_a[i] = tok;
+        prompt_a2[i] = tok;
+    }
+    for (600..640) |i| {
+        prompt_a2[i] = @intCast(10000 + (i * 11) % 3000);
+    }
+    for (520..610) |i| {
+        prompt_b[i] = @intCast(15000 + (i * 17) % 3000);
+    }
+
+    // 1. Cold references (no cache) for prompt_a2 and prompt_b
+    var cold_a2: std.ArrayList(u32) = .empty;
+    defer cold_a2.deinit(allocator);
+    _ = try eng.generateTokens(&prompt_a2, .{ .max_new_tokens = 24, .stop_on_eos = false }, &cold_a2, null, null);
+
+    var cold_b: std.ArrayList(u32) = .empty;
+    defer cold_b.deinit(allocator);
+    _ = try eng.generateTokens(&prompt_b, .{ .max_new_tokens = 24, .stop_on_eos = false }, &cold_b, null, null);
+
+    // 2. Populate cache with prompt_a (system_checkpoint=520, prompt_end=600, completion_end=~647)
+    var pcache = PrefixStateCache.init(allocator, 8);
+    defer pcache.deinit();
+
+    var warm_a: std.ArrayList(u32) = .empty;
+    defer warm_a.deinit(allocator);
+    const res_a = try eng.generateTokens(&prompt_a, .{
+        .max_new_tokens = 48,
+        .stop_on_eos = false,
+        .prefix_cache = &pcache,
+        .system_checkpoint_len = 520,
+        .save_prefix_cache = true,
+    }, &warm_a, null, null);
+    try std.testing.expectEqual(@as(u32, 0), res_a.cached_tokens);
+    // Should have saved system_checkpoint (520), prompt_end (600), and completion_end (>= 632)
+    try std.testing.expect(pcache.count() >= 2);
+
+    // 3. Exact retry on prompt_a -> 600/600 cached, 0 prefill, exact token match!
+    var retry_a: std.ArrayList(u32) = .empty;
+    defer retry_a.deinit(allocator);
+    const res_retry = try eng.generateTokens(&prompt_a, .{
+        .max_new_tokens = 48,
+        .stop_on_eos = false,
+        .prefix_cache = &pcache,
+        .save_prefix_cache = false,
+    }, &retry_a, null, null);
+    try std.testing.expectEqual(@as(u32, 600), res_retry.cached_tokens);
+    try std.testing.expectEqualSlices(u32, warm_a.items, retry_a.items);
+
+    // 4. Multi-turn extension prompt_a2 -> hits prompt_end (600/640 cached), exact match vs cold_a2!
+    var warm_a2: std.ArrayList(u32) = .empty;
+    defer warm_a2.deinit(allocator);
+    const res_a2 = try eng.generateTokens(&prompt_a2, .{
+        .max_new_tokens = 24,
+        .stop_on_eos = false,
+        .prefix_cache = &pcache,
+        .system_checkpoint_len = 520,
+        .save_prefix_cache = true,
+    }, &warm_a2, null, null);
+    try std.testing.expectEqual(@as(u32, 600), res_a2.cached_tokens);
+    try std.testing.expectEqualSlices(u32, cold_a2.items, warm_a2.items);
+
+    // 5. Sibling worker prompt_b -> hits system_checkpoint (520/610 cached), exact match vs cold_b!
+    var warm_b: std.ArrayList(u32) = .empty;
+    defer warm_b.deinit(allocator);
+    const res_b = try eng.generateTokens(&prompt_b, .{
+        .max_new_tokens = 24,
+        .stop_on_eos = false,
+        .prefix_cache = &pcache,
+        .system_checkpoint_len = 520,
+        .save_prefix_cache = true,
+    }, &warm_b, null, null);
+    try std.testing.expectEqual(@as(u32, 520), res_b.cached_tokens);
+    try std.testing.expectEqualSlices(u32, cold_b.items, warm_b.items);
+
+    // 5b. Wrapped-ring long-context parity (> slide_cap=4096 and > dspark_ctx_cap=1040, multi-chunk conv_bank flip!)
+    const long_a = try allocator.alloc(u32, 4300);
+    defer allocator.free(long_a);
+    const long_a2 = try allocator.alloc(u32, 4340);
+    defer allocator.free(long_a2);
+    for (0..4300) |i| {
+        const tok: u32 = @intCast(300 + (i * 29) % 8000);
+        long_a[i] = tok;
+        long_a2[i] = tok;
+    }
+    for (4300..4340) |i| {
+        long_a2[i] = @intCast(9000 + (i * 19) % 4000);
+    }
+
+    var cold_long: std.ArrayList(u32) = .empty;
+    defer cold_long.deinit(allocator);
+    _ = try eng.generateTokens(long_a2, .{ .max_new_tokens = 16, .stop_on_eos = false }, &cold_long, null, null);
+
+    var warm_long_base: std.ArrayList(u32) = .empty;
+    defer warm_long_base.deinit(allocator);
+    _ = try eng.generateTokens(long_a, .{
+        .max_new_tokens = 8,
+        .stop_on_eos = false,
+        .prefix_cache = &pcache,
+        .system_checkpoint_len = 4150,
+        .save_prefix_cache = true,
+    }, &warm_long_base, null, null);
+
+    var warm_long: std.ArrayList(u32) = .empty;
+    defer warm_long.deinit(allocator);
+    const res_long = try eng.generateTokens(long_a2, .{
+        .max_new_tokens = 16,
+        .stop_on_eos = false,
+        .prefix_cache = &pcache,
+        .save_prefix_cache = true,
+    }, &warm_long, null, null);
+    try std.testing.expectEqual(@as(u32, 4300), res_long.cached_tokens);
+    try std.testing.expectEqualSlices(u32, cold_long.items, warm_long.items);
+
+    // 6. Mid-prefill cancellation via TokenSink.isCancelled()
+    const CancelCtx = struct {
+        checks: usize = 0,
+        fn onBytes(_: *anyopaque, _: []const u8) !bool {
+            return true;
+        }
+        fn isCancelled(raw: *anyopaque) bool {
+            const s: *@This() = @ptrCast(@alignCast(raw));
+            s.checks += 1;
+            return s.checks >= 2;
+        }
+    };
+    var cctx = CancelCtx{};
+    const csink = srv_mod.TokenSink{
+        .ctx = &cctx,
+        .on_bytes_fn = CancelCtx.onBytes,
+        .is_cancelled_fn = CancelCtx.isCancelled,
+    };
+    try std.testing.expectError(
+        error.ClientDisconnected,
+        eng.prefillChunkedWithCache(&prompt_b, 0, true, 128, null, null, csink),
+    );
+    try std.testing.expectEqual(@as(usize, 2), cctx.checks);
 }

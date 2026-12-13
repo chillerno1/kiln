@@ -129,6 +129,7 @@ const flags_serve = [_][]const u8{
     "--inkling-model-id",
     "--inkling-ctx",
     "--inkling-kv",
+    "--inkling-prefix-cache",
     "--audio-models-dir",
     "--yue2-dir",
     "--acemusic-dir",
@@ -244,6 +245,7 @@ const flags_inkling_shared = [_][]const u8{
     "--raw",
     "--chat",
     "--model-id",
+    "--prefix-cache",
 };
 
 const flags_audio_info = [_][]const u8{

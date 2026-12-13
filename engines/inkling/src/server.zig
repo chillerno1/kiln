@@ -74,6 +74,7 @@ pub const ChatRequest = struct {
 
 pub const GenerationStats = struct {
     prompt_tokens: u32 = 0,
+    cached_tokens: u32 = 0,
     completion_tokens: u32 = 0,
     prefill_tps: f64 = 0.0,
     decode_tps: f64 = 0.0,
@@ -86,6 +87,8 @@ pub const TokenSink = struct {
     ctx: *anyopaque,
     on_bytes_fn: *const fn (ctx: *anyopaque, bytes: []const u8) anyerror!bool,
     on_token_id_fn: ?*const fn (ctx: *anyopaque, id: u32) anyerror!bool = null,
+    is_cancelled_fn: ?*const fn (ctx: *anyopaque) bool = null,
+    heartbeat_fn: ?*const fn (ctx: *anyopaque) anyerror!void = null,
 
     /// Push decoded bytes or control-token strings (`<|...|>`).
     /// Returns `false` when `<|content_model_end_sampling|>` / EOS is reached or client closed.
@@ -99,7 +102,54 @@ pub const TokenSink = struct {
         var buf: [256]u8 = undefined;
         return self.on_bytes_fn(self.ctx, tok.decodeTokenBytes(id, &buf));
     }
+
+    /// Non-blocking check for client socket disconnect / write failure (safe to call between prefill chunks).
+    pub fn isCancelled(self: TokenSink) bool {
+        if (self.is_cancelled_fn) |f| return f(self.ctx);
+        return false;
+    }
+
+    /// Optional periodic SSE keep-alive heartbeat during long cold prefills.
+    pub fn heartbeat(self: TokenSink) !void {
+        if (self.heartbeat_fn) |f| return f(self.ctx);
+    }
 };
+
+/// Non-blocking TCP peer disconnect detector (preserves any pipelined unread bytes via `MSG_PEEK`).
+pub fn isSocketClosed(fd: c_int) bool {
+    if (fd < 0) return true;
+    var pfd = [1]std.c.pollfd{.{
+        .fd = fd,
+        .events = std.c.POLL.IN,
+        .revents = 0,
+    }};
+    const rc = std.c.poll(&pfd, 1, 0);
+    if (rc < 0) {
+        const err = std.c._errno().*;
+        return err != @intFromEnum(std.c.E.INTR);
+    }
+    if (rc == 0) return false;
+    if ((pfd[0].revents & (std.c.POLL.ERR | std.c.POLL.HUP | std.c.POLL.NVAL)) != 0) {
+        // On macOS, POLLHUP can arrive alongside unread buffered bytes on a half-closed socket;
+        // if POLLERR/POLLNVAL is set, the socket is definitely dead.
+        if ((pfd[0].revents & (std.c.POLL.ERR | std.c.POLL.NVAL)) != 0) return true;
+    }
+    if ((pfd[0].revents & (std.c.POLL.IN | std.c.POLL.HUP)) != 0) {
+        var peek_byte: [1]u8 = undefined;
+        const n = std.c.recv(fd, &peek_byte, 1, std.c.MSG.PEEK | std.c.MSG.DONTWAIT);
+        if (n == 0) return true; // Peer sent FIN (EOF)
+        if (n < 0) {
+            const err = std.c._errno().*;
+            if (err == @intFromEnum(std.c.E.AGAIN) or err == @intFromEnum(std.c.E.INTR)) {
+                return (pfd[0].revents & std.c.POLL.HUP) != 0;
+            }
+            return true;
+        }
+        // n > 0: peer sent pipelined bytes; if POLLHUP is also set, wait until write fails or EOF.
+        return false;
+    }
+    return false;
+}
 
 pub const GenerateFn = *const fn (
     engine_ctx: ?*anyopaque,
@@ -1332,6 +1382,12 @@ pub const ServerConfig = struct {
 };
 
 pub const Server = struct {
+    const WaitNode = struct {
+        prev: ?*WaitNode = null,
+        next: ?*WaitNode = null,
+        in_queue: bool = false,
+    };
+
     allocator: Allocator,
     config: ServerConfig,
     engine_ctx: ?*anyopaque,
@@ -1339,7 +1395,18 @@ pub const Server = struct {
     tok: ?*const tokenizer.Tokenizer = null,
     listen_fd: c_int = -1,
     bound_port: u16 = 0,
-    req_counter: u64 = 0,
+    req_counter: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    active_requests: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    queued_requests: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    live_conn_threads: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    stopping: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    prefix_entries_gauge: ?*const std.atomic.Value(u32) = null,
+
+    turnstile_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
+    turnstile_cv: std.c.pthread_cond_t = std.c.PTHREAD_COND_INITIALIZER,
+    engine_busy: bool = false,
+    wait_head: ?*WaitNode = null,
+    wait_tail: ?*WaitNode = null,
 
     pub fn init(
         allocator: Allocator,
@@ -1355,6 +1422,89 @@ pub const Server = struct {
             .generate_fn = generate_fn,
             .tok = tok,
         };
+    }
+
+    pub fn setPrefixEntriesGauge(self: *Server, gauge: *const std.atomic.Value(u32)) void {
+        self.prefix_entries_gauge = gauge;
+    }
+
+    fn pushWaitNodeLocked(self: *Server, node: *WaitNode) void {
+        node.prev = self.wait_tail;
+        node.next = null;
+        node.in_queue = true;
+        if (self.wait_tail) |tail| {
+            tail.next = node;
+        } else {
+            self.wait_head = node;
+        }
+        self.wait_tail = node;
+    }
+
+    fn removeWaitNodeLocked(self: *Server, node: *WaitNode) void {
+        if (!node.in_queue) return;
+        if (node.prev) |p| {
+            p.next = node.next;
+        } else {
+            self.wait_head = node.next;
+        }
+        if (node.next) |n| {
+            n.prev = node.prev;
+        } else {
+            self.wait_tail = node.prev;
+        }
+        node.prev = null;
+        node.next = null;
+        node.in_queue = false;
+    }
+
+    /// FIFO inference turnstile that periodically checks `isSocketClosed(fd)` while queued,
+    /// immediately removing disconnected clients without wasting GPU time or stalling later requests.
+    fn acquireInferenceSlot(self: *Server, fd: c_int) bool {
+        var node = WaitNode{};
+        _ = std.c.pthread_mutex_lock(&self.turnstile_mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.turnstile_mu);
+
+        if (self.stopping.load(.acquire) or isSocketClosed(fd)) return false;
+
+        self.pushWaitNodeLocked(&node);
+        _ = self.queued_requests.fetchAdd(1, .monotonic);
+
+        while (self.engine_busy or self.wait_head != &node) {
+            if (self.stopping.load(.acquire) or isSocketClosed(fd)) {
+                self.removeWaitNodeLocked(&node);
+                _ = self.queued_requests.fetchSub(1, .monotonic);
+                _ = std.c.pthread_cond_broadcast(&self.turnstile_cv);
+                return false;
+            }
+            var ts: std.c.timespec = .{ .sec = 0, .nsec = 0 };
+            _ = std.c.clock_gettime(std.c.CLOCK.REALTIME, &ts);
+            ts.nsec += 100_000_000; // 100 ms poll interval for client disconnect while queued
+            if (ts.nsec >= 1_000_000_000) {
+                ts.sec += 1;
+                ts.nsec -= 1_000_000_000;
+            }
+            _ = std.c.pthread_cond_timedwait(&self.turnstile_cv, &self.turnstile_mu, &ts);
+        }
+
+        self.removeWaitNodeLocked(&node);
+        _ = self.queued_requests.fetchSub(1, .monotonic);
+
+        if (self.stopping.load(.acquire) or isSocketClosed(fd)) {
+            _ = std.c.pthread_cond_broadcast(&self.turnstile_cv);
+            return false;
+        }
+
+        self.engine_busy = true;
+        _ = self.active_requests.fetchAdd(1, .monotonic);
+        return true;
+    }
+
+    fn releaseInferenceSlot(self: *Server) void {
+        _ = std.c.pthread_mutex_lock(&self.turnstile_mu);
+        self.engine_busy = false;
+        _ = self.active_requests.fetchSub(1, .monotonic);
+        _ = std.c.pthread_cond_broadcast(&self.turnstile_cv);
+        _ = std.c.pthread_mutex_unlock(&self.turnstile_mu);
     }
 
     pub fn bindAndListen(self: *Server) !u16 {
@@ -1404,11 +1554,27 @@ pub const Server = struct {
         return self.bound_port;
     }
 
-    pub fn deinit(self: *Server) void {
+    pub fn stop(self: *Server) void {
+        self.stopping.store(true, .release);
         if (self.listen_fd >= 0) {
+            _ = std.c.shutdown(self.listen_fd, std.c.SHUT.RDWR);
             _ = c.close(self.listen_fd);
             self.listen_fd = -1;
         }
+        _ = std.c.pthread_mutex_lock(&self.turnstile_mu);
+        _ = std.c.pthread_cond_broadcast(&self.turnstile_cv);
+        _ = std.c.pthread_mutex_unlock(&self.turnstile_mu);
+    }
+
+    pub fn deinit(self: *Server) void {
+        self.stop();
+        // Wait for any detached per-connection worker threads to exit before destroying sync primitives.
+        while (self.live_conn_threads.load(.acquire) > 0) {
+            var req: std.c.timespec = .{ .sec = 0, .nsec = 2_000_000 };
+            _ = std.c.nanosleep(&req, null);
+        }
+        _ = std.c.pthread_cond_destroy(&self.turnstile_cv);
+        _ = std.c.pthread_mutex_destroy(&self.turnstile_mu);
     }
 
     pub fn dispatchPreRead(self: *Server, client_fd: c_int, method: []const u8, full_path: []const u8, body: []const u8) !void {
@@ -1424,21 +1590,55 @@ pub const Server = struct {
         });
     }
 
-    /// Blocking accept loop serving HTTP/1.1 + SSE requests sequentially with retained arena memory.
+    fn configureClientSocket(client_fd: c_int) void {
+        var one: c_int = 1;
+        var snd_tv: c.Timeval = .{ .tv_sec = 300, .tv_usec = 0 };
+        _ = c.setsockopt(client_fd, c.IPPROTO_TCP, c.TCP_NODELAY, &one, @sizeOf(c_int));
+        _ = c.setsockopt(client_fd, c.SOL_SOCKET, c.SO_SNDTIMEO, &snd_tv, @sizeOf(c.Timeval));
+        if (@hasDecl(c, "SO_NOSIGPIPE")) {
+            _ = c.setsockopt(client_fd, c.SOL_SOCKET, c.SO_NOSIGPIPE, &one, @sizeOf(c_int));
+        }
+    }
+
+    fn handleClientThread(self: *Server, client_fd: c_int) void {
+        defer _ = self.live_conn_threads.fetchSub(1, .release);
+        defer _ = c.close(client_fd);
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        self.handleConnection(client_fd, &arena);
+    }
+
+    /// Concurrent accept loop: spawns a thread per connection so `/health`, `/v1/models`, and
+    /// `/tokenize` answer lock-free (<1 ms) while GPU inference runs through the FIFO turnstile.
     pub fn serveForever(self: *Server) !void {
         if (self.listen_fd < 0) {
             _ = try self.bindAndListen();
         }
-        var arena = std.heap.ArenaAllocator.init(self.allocator);
-        defer arena.deinit();
+        while (!self.stopping.load(.acquire)) {
+            const lfd = self.listen_fd;
+            if (lfd < 0) break;
 
-        while (true) {
-            const accepted = self.acceptOne(&arena) catch return;
-            if (!accepted) break;
+            var client_addr: c.struct_sockaddr_in = std.mem.zeroes(c.struct_sockaddr_in);
+            var client_len: c.socklen_t = @sizeOf(c.struct_sockaddr_in);
+            const client_fd = c.accept(lfd, @ptrCast(&client_addr), &client_len);
+            if (client_fd < 0) {
+                if (self.stopping.load(.acquire)) break;
+                if (c.__error().* == c.EINTR) continue;
+                break;
+            }
+            configureClientSocket(client_fd);
+
+            _ = self.live_conn_threads.fetchAdd(1, .acq_rel);
+            const th = std.Thread.spawn(.{}, handleClientThread, .{ self, client_fd }) catch {
+                _ = self.live_conn_threads.fetchSub(1, .release);
+                _ = c.close(client_fd);
+                continue;
+            };
+            th.detach();
         }
     }
 
-    /// Accepts and handles a single client connection (supporting HTTP/1.1 keep-alive).
+    /// Accepts and handles a single client connection inline (supporting HTTP/1.1 keep-alive).
     pub fn acceptOne(self: *Server, arena: *std.heap.ArenaAllocator) !bool {
         if (self.listen_fd < 0) return error.ServerClosed;
         var client_addr: c.struct_sockaddr_in = std.mem.zeroes(c.struct_sockaddr_in);
@@ -1451,14 +1651,7 @@ pub const Server = struct {
         }
         defer _ = c.close(client_fd);
 
-        var one: c_int = 1;
-        var snd_tv: c.Timeval = .{ .tv_sec = 300, .tv_usec = 0 };
-        _ = c.setsockopt(client_fd, c.IPPROTO_TCP, c.TCP_NODELAY, &one, @sizeOf(c_int));
-        _ = c.setsockopt(client_fd, c.SOL_SOCKET, c.SO_SNDTIMEO, &snd_tv, @sizeOf(c.Timeval));
-        if (@hasDecl(c, "SO_NOSIGPIPE")) {
-            _ = c.setsockopt(client_fd, c.SOL_SOCKET, c.SO_NOSIGPIPE, &one, @sizeOf(c_int));
-        }
-
+        configureClientSocket(client_fd);
         self.handleConnection(client_fd, arena);
         return true;
     }
@@ -1578,10 +1771,18 @@ pub const Server = struct {
         }
 
         if (std.mem.eql(u8, http_req.method, "GET") and std.mem.eql(u8, http_req.path, "/health")) {
+            const active = self.active_requests.load(.acquire);
+            const queued = self.queued_requests.load(.acquire);
+            const cached_entries: u32 = if (self.prefix_entries_gauge) |g| g.load(.acquire) else 0;
             var body: std.ArrayList(u8) = .empty;
-            try body.appendSlice(req_alloc, "{\"status\":\"ok\",\"model\":");
+            try body.appendSlice(req_alloc, "{\"status\":\"ok\",\"version\":\"0.1.0\",\"model\":");
             try appendJsonString(req_alloc, &body, self.config.model_id);
-            try body.appendSlice(req_alloc, "}");
+            try appendFmt(
+                req_alloc,
+                &body,
+                ",\"active_requests\":{d},\"queued_requests\":{d},\"prefix_cache_entries\":{d}}}",
+                .{ active, queued, cached_entries },
+            );
             try sendJsonResponse(fd, req_alloc, "200 OK", body.items);
             return true;
         }
@@ -1666,10 +1867,12 @@ pub const Server = struct {
                 return true;
             };
 
-            self.req_counter += 1;
-            const req_id = self.req_counter;
+            const req_id = self.req_counter.fetchAdd(1, .monotonic) + 1;
             const created: i64 = @intCast(c.time(null));
             const model_name = if (chat_req.model.len > 0) chat_req.model else self.config.model_id;
+
+            if (!self.acquireInferenceSlot(fd)) return false;
+            defer self.releaseInferenceSlot();
 
             if (chat_req.stream) {
                 return try self.handleStreamingCompletion(fd, req_alloc, &chat_req, req_id, created, model_name);
@@ -1690,10 +1893,12 @@ pub const Server = struct {
                 return true;
             };
 
-            self.req_counter += 1;
-            const req_id = self.req_counter;
+            const req_id = self.req_counter.fetchAdd(1, .monotonic) + 1;
             const created: i64 = @intCast(c.time(null));
             const model_name = if (comp_req.model.len > 0) comp_req.model else self.config.model_id;
+
+            if (!self.acquireInferenceSlot(fd)) return false;
+            defer self.releaseInferenceSlot();
 
             if (comp_req.stream) {
                 return try self.handleStreamingTextCompletion(fd, req_alloc, &comp_req, req_id, created, model_name);
@@ -1834,6 +2039,17 @@ pub const Server = struct {
             if (self.tok) |t| return self.parser.feedToken(t, id);
             return false;
         }
+
+        fn isCancelled(ctx_ptr: *anyopaque) bool {
+            const self: *SseStreamBridge = @ptrCast(@alignCast(ctx_ptr));
+            return self.write_failed or isSocketClosed(self.fd);
+        }
+
+        fn heartbeat(ctx_ptr: *anyopaque) !void {
+            const self: *SseStreamBridge = @ptrCast(@alignCast(ctx_ptr));
+            if (self.write_failed) return error.SocketWriteFailed;
+            try self.maybeSendKeepAlive();
+        }
     };
 
     fn handleStreamingCompletion(
@@ -1882,10 +2098,12 @@ pub const Server = struct {
             .ctx = &bridge,
             .on_bytes_fn = SseStreamBridge.onBytes,
             .on_token_id_fn = if (self.tok != null) SseStreamBridge.onTokenId else null,
+            .is_cancelled_fn = SseStreamBridge.isCancelled,
+            .heartbeat_fn = SseStreamBridge.heartbeat,
         };
 
         const stats = self.generate_fn(self.engine_ctx, req_alloc, chat_req, sink) catch |err| {
-            if (bridge.write_failed) return false;
+            if (bridge.write_failed or err == error.ClientDisconnected) return false;
             return err;
         };
         if (bridge.write_failed) return false;
@@ -1941,6 +2159,7 @@ pub const Server = struct {
     }
 
     const NonStreamCollector = struct {
+        fd: c_int,
         alloc: Allocator,
         tok: ?*const tokenizer.Tokenizer,
         parser: ControlStreamParser = undefined,
@@ -1974,6 +2193,11 @@ pub const Server = struct {
             if (self.tok) |t| return self.parser.feedToken(t, id);
             return false;
         }
+
+        fn isCancelled(ctx_ptr: *anyopaque) bool {
+            const self: *NonStreamCollector = @ptrCast(@alignCast(ctx_ptr));
+            return isSocketClosed(self.fd);
+        }
     };
 
     fn handleNonStreamingCompletion(
@@ -1986,6 +2210,7 @@ pub const Server = struct {
         model_name: []const u8,
     ) !bool {
         var collector = NonStreamCollector{
+            .fd = fd,
             .alloc = req_alloc,
             .tok = self.tok,
         };
@@ -1995,9 +2220,11 @@ pub const Server = struct {
             .ctx = &collector,
             .on_bytes_fn = NonStreamCollector.onBytes,
             .on_token_id_fn = if (self.tok != null) NonStreamCollector.onTokenId else null,
+            .is_cancelled_fn = NonStreamCollector.isCancelled,
         };
 
         const stats = self.generate_fn(self.engine_ctx, req_alloc, chat_req, sink) catch |err| {
+            if (err == error.ClientDisconnected) return false;
             var err_body: std.ArrayList(u8) = .empty;
             try err_body.appendSlice(req_alloc, "{\"error\":{\"message\":");
             try appendJsonString(req_alloc, &err_body, @errorName(err));
@@ -2139,6 +2366,17 @@ pub const Server = struct {
             if (self.tok) |t| return self.streamer.feedToken(t, id);
             return false;
         }
+
+        fn isCancelled(ctx_ptr: *anyopaque) bool {
+            const self: *RawSseBridge = @ptrCast(@alignCast(ctx_ptr));
+            return self.write_failed or isSocketClosed(self.fd);
+        }
+
+        fn heartbeat(ctx_ptr: *anyopaque) !void {
+            const self: *RawSseBridge = @ptrCast(@alignCast(ctx_ptr));
+            if (self.write_failed) return error.SocketWriteFailed;
+            try self.maybeSendKeepAlive();
+        }
     };
 
     fn resolveEchoPrefix(self: *const Server, req_alloc: Allocator, comp_req: *const ChatRequest) ![]const u8 {
@@ -2191,10 +2429,12 @@ pub const Server = struct {
             .ctx = &bridge,
             .on_bytes_fn = RawSseBridge.onBytes,
             .on_token_id_fn = if (self.tok != null) RawSseBridge.onTokenId else null,
+            .is_cancelled_fn = RawSseBridge.isCancelled,
+            .heartbeat_fn = RawSseBridge.heartbeat,
         };
 
         const stats = self.generate_fn(self.engine_ctx, req_alloc, comp_req, sink) catch |err| {
-            if (bridge.write_failed) return false;
+            if (bridge.write_failed or err == error.ClientDisconnected) return false;
             return err;
         };
         if (bridge.write_failed) return false;
@@ -2227,6 +2467,7 @@ pub const Server = struct {
     }
 
     const RawNonStreamCollector = struct {
+        fd: c_int,
         alloc: Allocator,
         tok: ?*const tokenizer.Tokenizer,
         streamer: RawCompletionStreamer = undefined,
@@ -2247,6 +2488,11 @@ pub const Server = struct {
             if (self.tok) |t| return self.streamer.feedToken(t, id);
             return false;
         }
+
+        fn isCancelled(ctx_ptr: *anyopaque) bool {
+            const self: *RawNonStreamCollector = @ptrCast(@alignCast(ctx_ptr));
+            return isSocketClosed(self.fd);
+        }
     };
 
     fn handleNonStreamingTextCompletion(
@@ -2259,6 +2505,7 @@ pub const Server = struct {
         model_name: []const u8,
     ) !bool {
         var collector = RawNonStreamCollector{
+            .fd = fd,
             .alloc = req_alloc,
             .tok = self.tok,
         };
@@ -2278,9 +2525,11 @@ pub const Server = struct {
             .ctx = &collector,
             .on_bytes_fn = RawNonStreamCollector.onBytes,
             .on_token_id_fn = if (self.tok != null) RawNonStreamCollector.onTokenId else null,
+            .is_cancelled_fn = RawNonStreamCollector.isCancelled,
         };
 
         const stats = self.generate_fn(self.engine_ctx, req_alloc, comp_req, sink) catch |err| {
+            if (err == error.ClientDisconnected) return false;
             var err_body: std.ArrayList(u8) = .empty;
             try err_body.appendSlice(req_alloc, "{\"error\":{\"message\":");
             try appendJsonString(req_alloc, &err_body, @errorName(err));
@@ -2337,11 +2586,12 @@ fn appendUsageAndStats(alloc: Allocator, out: *std.ArrayList(u8), stats: Generat
     try appendFmt(
         alloc,
         out,
-        "\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}},\"x_inkmax\":{{\"prefill_tps\":{d:.2},\"decode_tps\":{d:.2},\"accept_rate\":{d:.4},\"ttft_ms\":{d:.2}}}",
+        "\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d},\"prompt_tokens_details\":{{\"cached_tokens\":{d}}}}},\"x_inkmax\":{{\"prefill_tps\":{d:.2},\"decode_tps\":{d:.2},\"accept_rate\":{d:.4},\"ttft_ms\":{d:.2}}}",
         .{
             stats.prompt_tokens,
             stats.completion_tokens,
             total,
+            stats.cached_tokens,
             stats.prefill_tps,
             stats.decode_tps,
             stats.accept_rate,
@@ -2763,4 +3013,149 @@ test "parseCompletionRequest and RawCompletionStreamer stop-sequence & UTF-8 bou
     try streamer.finish();
     try std.testing.expect(streamer.stopped_by_stop_seq);
     try std.testing.expectEqualStrings("Hello \xF0\x9F\x8E\x89 world ", col.buf.items);
+}
+
+test "Concurrent serveForever: lock-free /health during inference, queued client disconnect, and mid-request cancel" {
+    const BlockingMock = struct {
+        started: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        release: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        call_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+        cancelled_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+
+        fn generate(
+            ctx: ?*anyopaque,
+            _: Allocator,
+            _: *const ChatRequest,
+            sink: TokenSink,
+        ) !GenerationStats {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            const n = self.call_count.fetchAdd(1, .acq_rel) + 1;
+            if (n == 1) {
+                self.started.store(true, .release);
+                while (!self.release.load(.acquire)) {
+                    if (sink.isCancelled()) {
+                        _ = self.cancelled_count.fetchAdd(1, .acq_rel);
+                        return error.ClientDisconnected;
+                    }
+                    var ts: std.c.timespec = .{ .sec = 0, .nsec = 5_000_000 };
+                    _ = std.c.nanosleep(&ts, null);
+                }
+            }
+            _ = try sink.emitBytes("<|message_model|><|content_text|>ok<|end_message|><|content_model_end_sampling|>");
+            return .{
+                .prompt_tokens = 100,
+                .cached_tokens = 80,
+                .completion_tokens = 2,
+                .prefill_tps = 2000.0,
+                .decode_tps = 150.0,
+                .ttft_ms = 10.0,
+            };
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    var mock = BlockingMock{};
+    var prefix_gauge = std.atomic.Value(u32).init(3);
+    var srv = Server.init(
+        alloc,
+        .{ .host = "127.0.0.1", .port = 0, .model_id = "inkling-2-mini" },
+        &mock,
+        BlockingMock.generate,
+        null,
+    );
+    srv.setPrefixEntriesGauge(&prefix_gauge);
+    const port = try srv.bindAndListen();
+
+    const srv_th = try std.Thread.spawn(.{}, struct {
+        fn run(s: *Server) void {
+            s.serveForever() catch {};
+        }
+    }.run, .{&srv});
+    defer {
+        srv.stop();
+        srv_th.join();
+        srv.deinit();
+    }
+
+    const dial = struct {
+        fn open(p: u16) !c_int {
+            const fd = c.socket(c.AF_INET, c.SOCK_STREAM, 0);
+            try std.testing.expect(fd >= 0);
+            var addr: c.struct_sockaddr_in = std.mem.zeroes(c.struct_sockaddr_in);
+            addr.sin_len = @sizeOf(c.struct_sockaddr_in);
+            addr.sin_family = @intCast(c.AF_INET);
+            addr.sin_port = std.mem.nativeToBig(u16, p);
+            _ = c.inet_pton(c.AF_INET, "127.0.0.1", &addr.sin_addr);
+            try std.testing.expectEqual(@as(c_int, 0), c.connect(fd, @ptrCast(&addr), @sizeOf(c.struct_sockaddr_in)));
+            return fd;
+        }
+    }.open;
+
+    const req_body = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":false}";
+    var post_buf: [512]u8 = undefined;
+    const post_req = try std.fmt.bufPrint(
+        &post_buf,
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: {d}\r\n\r\n{s}",
+        .{ req_body.len, req_body },
+    );
+
+    // 1. Start Request 1 (blocks inside generate_fn until client disconnects)
+    const fd1 = try dial(port);
+    try writeAll(fd1, post_req);
+    while (!mock.started.load(.acquire)) {
+        var ts: std.c.timespec = .{ .sec = 0, .nsec = 2_000_000 };
+        _ = std.c.nanosleep(&ts, null);
+    }
+
+    // 2. Start Request 2 (queues behind Request 1)
+    const fd2 = try dial(port);
+    try writeAll(fd2, post_req);
+    while (srv.queued_requests.load(.acquire) < 1) {
+        var ts: std.c.timespec = .{ .sec = 0, .nsec = 2_000_000 };
+        _ = std.c.nanosleep(&ts, null);
+    }
+
+    // 3. GET /health MUST answer immediately lock-free with active=1, queued=1, prefix_cache_entries=3!
+    const hfd = try dial(port);
+    defer _ = c.close(hfd);
+    try writeAll(hfd, "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    var rbuf: [4096]u8 = undefined;
+    const hn = readOnce(hfd, &rbuf).?;
+    const hresp = rbuf[0..hn];
+    try std.testing.expect(std.mem.indexOf(u8, hresp, "\"status\":\"ok\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hresp, "\"active_requests\":1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hresp, "\"queued_requests\":1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hresp, "\"prefix_cache_entries\":3") != null);
+
+    // 4. Close queued Request 2 -> must drop out of queue while Request 1 is still active!
+    _ = c.close(fd2);
+    var wait_iters: usize = 0;
+    while (srv.queued_requests.load(.acquire) != 0 and wait_iters < 200) : (wait_iters += 1) {
+        var ts: std.c.timespec = .{ .sec = 0, .nsec = 5_000_000 };
+        _ = std.c.nanosleep(&ts, null);
+    }
+    try std.testing.expectEqual(@as(u32, 0), srv.queued_requests.load(.acquire));
+
+    // 5. Queue Request 3, then disconnect active Request 1 -> Request 1 must cancel via sink.isCancelled()
+    //    and Request 3 must immediately run and succeed with cached_tokens:80!
+    const fd3 = try dial(port);
+    defer _ = c.close(fd3);
+    try writeAll(fd3, post_req);
+    while (srv.queued_requests.load(.acquire) < 1) {
+        var ts: std.c.timespec = .{ .sec = 0, .nsec = 2_000_000 };
+        _ = std.c.nanosleep(&ts, null);
+    }
+
+    _ = c.close(fd1);
+
+    var r3_all: std.ArrayList(u8) = .empty;
+    defer r3_all.deinit(alloc);
+    while (readOnce(fd3, &rbuf)) |n| {
+        try r3_all.appendSlice(alloc, rbuf[0..n]);
+    }
+    try std.testing.expect(std.mem.indexOf(u8, r3_all.items, "\"content\":\"ok\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r3_all.items, "\"cached_tokens\":80") != null);
+    try std.testing.expectEqual(@as(u32, 1), mock.cancelled_count.load(.acquire));
+    // Request 2 was dropped from the queue so generate_fn was called only twice (Req 1 + Req 3)!
+    try std.testing.expectEqual(@as(u32, 2), mock.call_count.load(.acquire));
 }

@@ -47,7 +47,7 @@ const help_text =
     \\             [--qwen4-prefill-mode int8|bf16] [--qwen4-prefill-chunk 4096]
     \\             [--qwen4-temperature 1.0] [--qwen4-top-p 0.95] [--qwen4-top-k 20]
     \\             [--qwen4-presence-penalty 0.0] [--qwen4-effort off|low|medium|high]
-    \\             [--inkling-model DIR] [--inkling-model-id ID] [--inkling-kv q4|q8|bf16] [--inkling-ctx 1048576]
+    \\             [--inkling-model DIR] [--inkling-model-id ID] [--inkling-kv q4|q8|bf16] [--inkling-ctx 1048576] [--inkling-prefix-cache 16]
     \\             [--audio-models-dir DIR] [--yue2-dir DIR] [--acemusic-dir DIR] [--loras-dir DIR]
     \\             [--codec-precision fast|fp32] [--yue2-quant auto|bf16|q8_0]
     \\             [--jev-model PATH_OR_DIR] [--jev-ctx 8192] [--jev-state-cache 16] [--jev-state-cache-tokens 8192]
@@ -240,6 +240,8 @@ fn run(init: std.process.Init) !void {
                     ucfg.inkling_ctx_explicit = true;
                 } else if (std.mem.eql(u8, flag, "--inkling-kv")) {
                     if (std.ascii.eqlIgnoreCase(val, "bf16")) ucfg.inkling_kv = .bf16 else if (std.ascii.eqlIgnoreCase(val, "q8")) ucfg.inkling_kv = .q8 else if (std.ascii.eqlIgnoreCase(val, "q4")) ucfg.inkling_kv = .q4 else return error.InvalidKvMode;
+                } else if (std.mem.eql(u8, flag, "--inkling-prefix-cache")) {
+                    ucfg.inkling_prefix_cache = try std.fmt.parseInt(usize, val, 10);
                 } else if (std.mem.eql(u8, flag, "--audio-models-dir")) {
                     ucfg.audio_models_dir = val;
                 } else if (std.mem.eql(u8, flag, "--yue2-dir")) {

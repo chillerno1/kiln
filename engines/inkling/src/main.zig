@@ -904,6 +904,7 @@ fn runServe(
     kv_mode: KvCacheMode,
     draft_depth: ?u32,
     model_id: []const u8,
+    prefix_cache_entries: usize,
 ) !void {
     var tok = try loadTokenizerFromModelDir(allocator, model_dir);
     defer tok.deinit();
@@ -916,9 +917,13 @@ fn runServe(
     });
     defer eng.deinit();
 
+    var prefix_cache = engine_mod.PrefixStateCache.init(allocator, prefix_cache_entries);
+    defer prefix_cache.deinit();
+
     var bridge_ctx = engine_mod.ServerEngineContext{
         .engine = &eng,
         .tok = &tok,
+        .prefix_cache = if (prefix_cache_entries > 0) &prefix_cache else null,
     };
 
     var server = srv_mod.Server.init(
@@ -933,10 +938,11 @@ fn runServe(
         &tok,
     );
     defer server.deinit();
+    server.setPrefixEntriesGauge(&prefix_cache.entries_gauge);
 
     const actual_port = try server.bindAndListen();
     posix_io.printOut(
-        "inkmax OpenAI API listening on http://{s}:{d}/v1 (model={s}, gpu={s}, ctx={d}, kv={s}, load={d:.1}ms, zero-malloc=on)\n",
+        "inkmax OpenAI API listening on http://{s}:{d}/v1 (model={s}, gpu={s}, ctx={d}, kv={s}, prefix-cache={d}, load={d:.1}ms, zero-malloc=on)\n",
         .{
             host,
             actual_port,
@@ -944,6 +950,7 @@ fn runServe(
             eng.deviceName(),
             max_ctx,
             @tagName(kv_mode),
+            prefix_cache_entries,
             eng.weights.load_ms,
         },
     );
@@ -959,7 +966,7 @@ fn printUsage() void {
         \\  inkmax profile [--model <dir>]
         \\  inkmax bench   [--model <dir>] [--runs 7] [--tag <name>] [--ledger <path>]
         \\  inkmax run     [--model <dir>] -p "<prompt>" [--max-tokens N] [--raw|--chat] [--draft-depth auto|0..7] [--think|--no-think] [--effort <lvl>] [--kv bf16|q8|q4] [--ctx N]
-        \\  inkmax serve   [--model <dir>] [--model-id <id>] [--host 127.0.0.1] [--port 8080] [--ctx 1048576] [--kv q4|q8|bf16] [--draft-depth auto|0..7]
+        \\  inkmax serve   [--model <dir>] [--model-id <id>] [--host 127.0.0.1] [--port 8080] [--ctx 1048576] [--kv q4|q8|bf16] [--draft-depth auto|0..7] [--prefix-cache 16]
         \\
     , .{});
 }
@@ -999,6 +1006,7 @@ pub fn runWithArgs(allocator: std.mem.Allocator, args: []const [:0]const u8) !vo
     var runs: usize = 7;
     var raw_override: ?bool = null;
     var model_id_opt: ?[]const u8 = null;
+    var prefix_cache_entries: usize = 16;
 
     var i: usize = 2;
     while (i < args.len) : (i += 1) {
@@ -1075,6 +1083,10 @@ pub fn runWithArgs(allocator: std.mem.Allocator, args: []const [:0]const u8) !vo
             i += 1;
             if (i >= args.len) return error.MissingArgValue;
             model_id_opt = args[i];
+        } else if (std.mem.eql(u8, arg, "--prefix-cache")) {
+            i += 1;
+            if (i >= args.len) return error.MissingArgValue;
+            prefix_cache_entries = try std.fmt.parseInt(usize, args[i], 10);
         } else {
             posix_io.printErr("Unknown argument: {s}\n", .{arg});
             return error.UnknownArgument;
@@ -1099,7 +1111,7 @@ pub fn runWithArgs(allocator: std.mem.Allocator, args: []const [:0]const u8) !vo
         const serve_ctx: u32 = if (max_ctx_set) max_ctx else meta.model_max_length;
         const serve_kv: KvCacheMode = if (kv_set) kv_mode else .q4;
         const serve_model_id = model_id_opt orelse meta.default_model_id;
-        try runServe(allocator, model_dir, host, port, serve_ctx, serve_kv, draft_depth, serve_model_id);
+        try runServe(allocator, model_dir, host, port, serve_ctx, serve_kv, draft_depth, serve_model_id, prefix_cache_entries);
     } else {
         printUsage();
         return error.UnknownCommand;
@@ -1113,5 +1125,6 @@ test {
     _ = @import("tokenizer.zig");
     _ = @import("server.zig");
     _ = @import("dspark.zig");
+    _ = @import("prefix_cache.zig");
     _ = @import("engine.zig");
 }

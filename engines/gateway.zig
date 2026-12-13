@@ -55,6 +55,7 @@ pub const UnifiedServeConfig = struct {
     inkling_ctx_explicit: bool = false,
     inkling_kv: ink_specs.KvCacheMode = .q4,
     inkling_draft_depth: ?u32 = null,
+    inkling_prefix_cache: usize = 16,
 
     // Audio (SA3 Medium, SA3 Small-Music, YuE2-RS-FTW-4.6B, ACE-Music-V1-Flash) options
     audio_models_dir: []const u8 = "",
@@ -91,9 +92,9 @@ const Qwen4Bundle = struct {
 const InklingBundle = struct {
     tok: ink_tok.Tokenizer,
     eng: ink_engine.Engine,
+    prefix_cache: ink_engine.PrefixStateCache,
     bridge: ink_engine.ServerEngineContext,
     srv: ink_server.Server,
-    mutex: std.Io.Mutex = .init,
 };
 
 const AudioBundle = struct {
@@ -206,6 +207,7 @@ pub fn serveUnified(
     var ink_opt: ?*InklingBundle = null;
     defer if (ink_opt) |ink| {
         ink.srv.deinit();
+        ink.prefix_cache.deinit();
         ink.eng.deinit();
         ink.tok.deinit();
         allocator.destroy(ink);
@@ -232,11 +234,14 @@ pub fn serveUnified(
         });
         errdefer ink.eng.deinit();
 
+        ink.prefix_cache = ink_engine.PrefixStateCache.init(allocator, cfg.inkling_prefix_cache);
+        errdefer ink.prefix_cache.deinit();
+
         ink.bridge = .{
             .engine = &ink.eng,
             .tok = &ink.tok,
+            .prefix_cache = if (cfg.inkling_prefix_cache > 0) &ink.prefix_cache else null,
         };
-        ink.mutex = .init;
         ink.srv = ink_server.Server.init(
             allocator,
             .{ .host = cfg.host, .port = cfg.port, .model_id = eff_ink_id },
@@ -244,6 +249,7 @@ pub fn serveUnified(
             ink_engine.ServerEngineContext.generateCallback,
             &ink.tok,
         );
+        ink.srv.setPrefixEntriesGauge(&ink.prefix_cache.entries_gauge);
         ink_opt = ink;
     }
 
@@ -579,8 +585,6 @@ fn handleGatewayStream(rctx: anytype, stream: std.Io.net.Stream) void {
 
     if (std.mem.eql(u8, path, "/tokenize") or std.mem.eql(u8, path, "/v1/token/encode")) {
         if (rctx.ink) |ink| {
-            ink.mutex.lockUncancelable(rctx.io);
-            defer ink.mutex.unlock(rctx.io);
             ink.srv.dispatchPreRead(fd, method, full_target, body) catch {};
             return;
         }
@@ -588,8 +592,6 @@ fn handleGatewayStream(rctx: anytype, stream: std.Io.net.Stream) void {
 
     if (wants_inkling) {
         if (rctx.ink) |ink| {
-            ink.mutex.lockUncancelable(rctx.io);
-            defer ink.mutex.unlock(rctx.io);
             ink.srv.dispatchPreRead(fd, method, full_target, body) catch {};
             return;
         }
@@ -600,8 +602,6 @@ fn handleGatewayStream(rctx: anytype, stream: std.Io.net.Stream) void {
         return;
     }
     if (rctx.ink) |ink| {
-        ink.mutex.lockUncancelable(rctx.io);
-        defer ink.mutex.unlock(rctx.io);
         ink.srv.dispatchPreRead(fd, method, full_target, body) catch {};
         return;
     }

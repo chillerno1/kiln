@@ -83,6 +83,7 @@ pub const required_cli_commands = [_][]const u8{
 
 pub const required_readme_flags = [_][]const u8{
     "--qwen4-model",
+    "--qwen4-vision-model",
     "--inkling-model",
     "--audio-models-dir",
     "--models-dir",
@@ -125,6 +126,8 @@ const flags_serve = [_][]const u8{
     "--qwen4-top-k",
     "--qwen4-presence-penalty",
     "--qwen4-effort",
+    "--qwen4-vision-model",
+    "--qwen4-max-image-tokens",
     "--inkling-model",
     "--inkling-model-id",
     "--inkling-ctx",
@@ -195,6 +198,8 @@ const flags_qwen4_serve = [_][]const u8{
     "--default-effort",
     "--bit-locked",
     "--rebuild-cache",
+    "--vision-model",
+    "--max-image-tokens",
     "--help",
     "-h",
 };

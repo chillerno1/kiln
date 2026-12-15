@@ -429,6 +429,20 @@ pub const PrefixStateCache = struct {
         slot_id: u16,
         tokens: []const u32,
     ) !RestoreResult {
+        return self.restoreToSlotEx(eng, slot_id, tokens, tokens);
+    }
+
+    /// `restoreToSlot` matching on `key_tokens` (multimodal prompts key `<|image_pad|>` rows by image
+    /// content hash) while patching the MTP boundary with the real vocabulary id from `real_tokens`.
+    pub fn restoreToSlotEx(
+        self: *PrefixStateCache,
+        eng: *engine_mod.Engine,
+        slot_id: u16,
+        key_tokens: []const u32,
+        real_tokens: []const u32,
+    ) !RestoreResult {
+        std.debug.assert(real_tokens.len == key_tokens.len);
+        const tokens = key_tokens;
         const want_df = (eng.dflash2 != null);
         const want_mtp = (eng.mtp != null);
         const want_mtp_off: i32 = if (eng.mtp) |m| m.pos_offset else 0;
@@ -493,7 +507,7 @@ pub const PrefixStateCache = struct {
                     var last_hc_local: [Arch.hc_dim * 2]u8 = undefined;
                     @memcpy(&last_hc_local, e.mtp_last_target_hc.?[0 .. Arch.hc_dim * 2]);
                     // Rewrite MTP position `P - 1` with `(tokens[P], last_target_hc)` after CoW-unsharing its block!
-                    try eng.patchMtpBoundaryToken(slot_id, @intCast(P - 1), tokens[P], &last_hc_local);
+                    try eng.patchMtpBoundaryToken(slot_id, @intCast(P - 1), real_tokens[P], &last_hc_local);
                 }
             }
         }
@@ -648,6 +662,11 @@ test "PrefixStateCache zero-copy CoW save/restore, block-pressure LRU eviction, 
     eng.gdn_conv_state = .{ gdn_conv_buf, null };
     eng.ple_conv_state = .{ ple_conv_buf, null };
     eng.slot_state_bank = slot_banks;
+    const slot_spans = try allocator.alloc(u8, ms);
+    defer allocator.free(slot_spans);
+    @memset(slot_spans, 0);
+    eng.slot_mrope_spans = slot_spans;
+    eng.mrope_active_slots = 0;
     eng.pending_rollback = .{};
     eng.pending_dflash_ctx = .{};
     eng.qsa_k_pool = qsa_k_buf;

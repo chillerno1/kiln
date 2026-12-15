@@ -47,6 +47,9 @@ pub const UnifiedServeConfig = struct {
     qwen4_top_k: u32 = 20,
     qwen4_presence_penalty: f32 = 0.0,
     qwen4_effort: qwen4.tokenizer.ReasoningEffort = .low,
+    /// Vision tower for `image_url` content: null/`off` (text-only), `auto` (the Qwen4 checkpoint), or a directory.
+    qwen4_vision_model: ?[]const u8 = null,
+    qwen4_max_image_tokens: u32 = qwen4.vision_preproc.default_max_tokens,
 
     // Inkling 2 Mini options
     inkling_model_dir: ?[]const u8 = null,
@@ -85,6 +88,7 @@ pub const UnifiedServeConfig = struct {
 const Qwen4Bundle = struct {
     tok: qwen4.tokenizer.Tokenizer,
     eng: qwen4.engine.Engine,
+    vision: ?qwen4.vision.Tower,
     srv: qwen4.server.Server,
     worker: std.Thread,
 };
@@ -144,6 +148,7 @@ pub fn serveUnified(
     defer if (q4_opt) |q| {
         q.srv.stopWorker(q.worker);
         q.srv.deinit();
+        if (q.vision) |*t| t.deinit();
         q.eng.deinit();
         q.tok.deinit();
         allocator.destroy(q);
@@ -157,6 +162,9 @@ pub fn serveUnified(
         const lib_path = try qwen4.resolveMetallibPath(&lib_buf);
         q.tok = try qwen4.tokenizer.Tokenizer.loadFromModelDir(allocator, m_dir);
         errdefer q.tok.deinit();
+
+        const vision_dir = try qwen4.vision.resolveDir(allocator, cfg.qwen4_vision_model, m_dir);
+        const max_image_tokens = @max(cfg.qwen4_max_image_tokens, 64);
 
         const blk_sz: u32 = @intCast(qwen4.scheduler.kv_block_tokens);
         const blks_per_seq: u32 = (cfg.qwen4_ctx + blk_sz - 1) / blk_sz;
@@ -174,8 +182,12 @@ pub fn serveUnified(
             .reserve_mtp_kv = (cfg.qwen4_spec == .mtp),
             .prefix_cache_entries = cfg.qwen4_prefix_cache,
             .memory_cap_bytes = if (cfg.memory_cap_mib) |mib| mib << 20 else null,
+            .reserve_vision_bytes = if (vision_dir != null) qwen4.vision.reserveBytes(max_image_tokens) else 0,
         });
         errdefer q.eng.deinit();
+
+        q.vision = if (vision_dir) |d| try qwen4.vision.Tower.init(allocator, q.eng.ctx, d) else null;
+        errdefer if (q.vision) |*t| t.deinit();
 
         if (cfg.qwen4_spec == .dflash2) {
             var draft_buf: [4096]u8 = undefined;
@@ -197,6 +209,8 @@ pub fn serveUnified(
             .default_top_k = cfg.qwen4_top_k,
             .default_presence_penalty = cfg.qwen4_presence_penalty,
             .default_effort = cfg.qwen4_effort,
+            .vision = if (q.vision) |*t| t else null,
+            .max_image_tokens = max_image_tokens,
         }, &q.eng, &q.tok);
         errdefer q.srv.deinit();
 

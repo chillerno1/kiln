@@ -125,7 +125,7 @@ typedef struct Q4QsaPrepParams {
     float rope_theta;           // 1e7
     float eps;                  // 1e-6
     uint32_t kv_mode;           // 0=bf16 (M1), 1=q8, 2=q4
-    uint32_t _pad0;
+    uint32_t mrope;             // 1 = resolve 3-D interleaved M-RoPE positions via the slot span table
     uint32_t _pad1;
 } Q4QsaPrepParams;
 
@@ -139,10 +139,75 @@ typedef struct Q4QsaIdxParams {
     uint32_t max_blocks_per_seq; // stride of block_tables per slot
     float rope_theta;            // 1e7
     float eps;                   // 1e-6
-    uint32_t flags;              // bit 0: bit_locked (skip ascending block-ID sort)
+    uint32_t flags;              // bit 0: bit_locked (skip ascending block-ID sort), bit 1: M-RoPE span table
     uint32_t _pad1;
     uint32_t _pad2;
 } Q4QsaIdxParams;
+
+// 3-D interleaved M-RoPE (mrope_section [11, 11, 10]) per-slot span table.
+// Row `slot` holds `Q4_MROPE_ROW` uint4 entries: entry 0 = {n_spans, 0, 0, 0}, entries 1..n_spans =
+// image token runs sorted by `kv_start`. Text tokens (and slots without spans) use t = h = w = kv_pos,
+// so text-only rotations stay bit-identical to the 1-D NeoX path.
+typedef struct Q4MropeSpan {
+    uint32_t kv_start;   // KV index of the first `<|image_pad|>` token
+    uint32_t grid;       // merged grid: gh | (gw << 16)
+    uint32_t rope_start; // temporal rope position of the image (h/w start from it too)
+    int32_t delta_after; // rope_pos - kv_pos for text tokens after this span
+} Q4MropeSpan;
+
+#define Q4_MROPE_MAX_SPANS 64u
+#define Q4_MROPE_ROW (Q4_MROPE_MAX_SPANS + 1u)
+
+// Vision tower (Qwen3-VL ViT, 27 blocks, hidden 1152, 16 heads x 72) kernel params.
+typedef struct Q4VisPatchParams {
+    uint32_t n_patches;
+    uint32_t hidden;        // 1152
+    uint32_t _pad0;
+    uint32_t _pad1;
+} Q4VisPatchParams;
+
+typedef struct Q4VisLnParams {
+    uint32_t rows;
+    uint32_t dim;           // 1152
+    uint32_t add_residual;  // 1: x += t (bf16) before the norm and write x back
+    float eps;              // 1e-6
+} Q4VisLnParams;
+
+typedef struct Q4VisRopeParams {
+    uint32_t n_patches;
+    uint32_t n_heads;       // 16
+    uint32_t head_dim;      // 72
+    uint32_t pad_dim;       // 96 (zero-padded Q/K/V row stride per head)
+    uint32_t grid_w;        // patch grid width (unmerged)
+    float theta;            // 10000
+    uint32_t _pad0;
+    uint32_t _pad1;
+} Q4VisRopeParams;
+
+typedef struct Q4VisAttnParams {
+    uint32_t n_tokens;
+    uint32_t n_heads;       // 16
+    uint32_t head_dim;      // 72
+    uint32_t pad_dim;       // 96
+    float scale;            // 72^-0.5
+    uint32_t _pad0;
+    uint32_t _pad1;
+    uint32_t _pad2;
+} Q4VisAttnParams;
+
+typedef struct Q4VisGeluParams {
+    uint32_t n_elems;
+    uint32_t mode;          // 0 = tanh approximation (ViT MLP), 1 = exact erf (merger)
+    uint32_t _pad0;
+    uint32_t _pad1;
+} Q4VisGeluParams;
+
+typedef struct Q4VisInjectParams {
+    uint32_t n_tokens;
+    uint32_t hidden_size;   // 2048
+    uint32_t hc_count;      // 4 (target hyper streams) or 1 (MTP embedding)
+    uint32_t _pad0;
+} Q4VisInjectParams;
 
 typedef struct Q4QsaAttnParams {
     uint32_t n_tokens;

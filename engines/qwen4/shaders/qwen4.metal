@@ -2628,6 +2628,33 @@ kernel void q4_gdn_step_fused_ng(
 // 8. Qwen Sparse Attention (`10` full_attention layers + Paged KV + 4:1 Indexer)
 // ============================================================================
 
+// 3-D interleaved M-RoPE: resolve the (t, h, w) rope position of KV index `kv_pos` in `slot`
+// from the per-slot image span table (see `Q4MropeSpan`). Text tokens map to t = h = w.
+inline uint3 q4_mrope_position(const device uint4* tbl, uint slot, uint kv_pos) {
+    const device uint4* row = tbl + size_t(slot) * size_t(Q4_MROPE_ROW);
+    const uint n = min(row[0].x, Q4_MROPE_MAX_SPANS);
+    for (uint i = n; i > 0u; --i) {
+        const uint4 s = row[i];
+        if (s.x <= kv_pos) {
+            const uint gh = s.y & 0xFFFFu;
+            const uint gw = s.y >> 16;
+            const uint idx = kv_pos - s.x;
+            if (idx < gh * gw) return uint3(s.z, s.z + idx / gw, s.z + idx % gw);
+            return uint3(uint(int(kv_pos) + as_type<int>(s.w)));
+        }
+    }
+    return uint3(kv_pos);
+}
+
+// mrope_section [11, 11, 10] interleaved over the 32 rotary pairs: h = 1, 4, ..., 31;
+// w = 2, 5, ..., 29; t = the remaining pairs.
+inline uint q4_mrope_pair_pos(uint3 pos3, uint pair_idx) {
+    const uint m = pair_idx % 3u;
+    if (m == 1u) return pos3.y;
+    if (m == 2u && pair_idx < 30u) return pos3.z;
+    return pos3.x;
+}
+
 inline void apply_neox_partial_rope_pair(
     thread float& x0, thread float& x1,
     uint pair_idx, uint rotary_dim, uint pos, float theta
@@ -2735,6 +2762,7 @@ kernel void q4_qsa_qk_rope_append(
     const device uint32_t* token_pos [[buffer(10)]], // [M]
     const device uint32_t* block_tables [[buffer(11)]], // [max_slots, max_blocks_per_seq]
     constant Q4QsaPrepParams& p [[buffer(12)]],
+    const device uint4* mrope_tbl [[buffer(13)]],    // [max_slots, Q4_MROPE_ROW] (read only when p.mrope)
     uint2 tg_pos [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]
@@ -2745,6 +2773,9 @@ kernel void q4_qsa_qk_rope_append(
     if (row >= p.n_tokens) return;
     const uint D = p.head_dim; // 256
     const uint pos = token_pos[row];
+    const uint rope_pos = (p.mrope != 0u)
+        ? q4_mrope_pair_pos(q4_mrope_position(mrope_tbl, slot_ids[row], pos), lane)
+        : pos;
 
     if (unit < p.n_heads) {
         const uint h = unit;
@@ -2769,7 +2800,7 @@ kernel void q4_qsa_qk_rope_append(
             v[j] = v[j] * inv_rms * float(q_norm_w[lane + j * 32u]);
         }
         // NeoX partial RoPE on rotary_dim = 64 -> pair (lane, lane + 32) is (v[0], v[1])!
-        apply_neox_partial_rope_pair(v[0], v[1], lane, p.rotary_dim, pos, p.rope_theta);
+        apply_neox_partial_rope_pair(v[0], v[1], lane, p.rotary_dim, rope_pos, p.rope_theta);
         #pragma unroll
         for (uint j = 0u; j < 8u; ++j) {
             q_dst[lane + j * 32u] = bfloat(v[j]);
@@ -2802,7 +2833,7 @@ kernel void q4_qsa_qk_rope_append(
         for (uint j = 0u; j < 8u; ++j) {
             kv[j] = kv[j] * inv_rms * float(k_norm_w[lane + j * 32u]);
         }
-        apply_neox_partial_rope_pair(kv[0], kv[1], lane, p.rotary_dim, pos, p.rope_theta);
+        apply_neox_partial_rope_pair(kv[0], kv[1], lane, p.rotary_dim, rope_pos, p.rope_theta);
         q4_store_kv_slot_32((device uint8_t*)k_pool, slot_idx, p.kv_mode, kv, lane);
         q4_store_kv_slot_32((device uint8_t*)v_pool, slot_idx, p.kv_mode, vv, lane);
     }
@@ -2819,6 +2850,7 @@ kernel void q4_qsa_idx_write_q_rawk(
     const device uint32_t* token_pos [[buffer(5)]],
     const device uint32_t* block_tables [[buffer(6)]], // [max_slots, max_blocks_per_seq]
     constant Q4QsaIdxParams& p [[buffer(7)]],
+    const device uint4* mrope_tbl [[buffer(8)]],       // [max_slots, Q4_MROPE_ROW] (flags bit 1)
     uint row [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint sg_id [[simdgroup_index_in_threadgroup]],
@@ -2829,6 +2861,9 @@ kernel void q4_qsa_idx_write_q_rawk(
     const uint half_rot = p.rotary_dim >> 1; // 32
     const uint slot = slot_ids[row];
     const uint pos = token_pos[row];
+    const uint rope_pos = ((p.flags & 2u) != 0u)
+        ? q4_mrope_pair_pos(q4_mrope_position(mrope_tbl, slot, pos), lane)
+        : pos;
     const device bfloat* src = idx_qk + size_t(row) * size_t((p.n_heads + 1u) * D);
 
     // Copy raw_k into paged raw_k_cache[phys_blk, pos & 15, :]
@@ -2857,7 +2892,7 @@ kernel void q4_qsa_idx_write_q_rawk(
         }
         // NeoX partial RoPE on lanes 0..31 (pair (lane, lane + 32) -> v[0], v[1])!
         if (lane < half_rot) {
-            apply_neox_partial_rope_pair(v[0], v[1], lane, p.rotary_dim, pos, p.rope_theta);
+            apply_neox_partial_rope_pair(v[0], v[1], lane, p.rotary_dim, rope_pos, p.rope_theta);
         }
         #pragma unroll
         for (uint j = 0; j < 4u; ++j) {
@@ -2877,6 +2912,7 @@ kernel void q4_qsa_idx_pool_blocks(
     const device uint32_t* token_pos [[buffer(4)]],
     const device uint32_t* block_tables [[buffer(5)]], // [max_slots, max_blocks_per_seq]
     constant Q4QsaIdxParams& p [[buffer(6)]],
+    const device uint4* mrope_tbl [[buffer(7)]],       // [max_slots, Q4_MROPE_ROW] (flags bit 1)
     uint row [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]]
 ) {
@@ -2912,7 +2948,11 @@ kernel void q4_qsa_idx_pool_blocks(
         v[j] = v[j] * inv_rms * float(k_ln_w[lane + j * 32u]);
     }
     if (lane < half_rot) {
-        apply_neox_partial_rope_pair(v[0], v[1], lane, p.rotary_dim, start_pos, p.rope_theta);
+        // Pooled block keys rotate at the block's first KV index (`full_position_ids[..., start]`).
+        const uint rope_pos = ((p.flags & 2u) != 0u)
+            ? q4_mrope_pair_pos(q4_mrope_position(mrope_tbl, slot, start_pos), lane)
+            : start_pos;
+        apply_neox_partial_rope_pair(v[0], v[1], lane, p.rotary_dim, rope_pos, p.rope_theta);
     }
     #pragma unroll
     for (uint j = 0; j < 4u; ++j) {
@@ -8699,3 +8739,5 @@ kernel void q4_mtp_add_emb(
         h4[i] = uint4(as_type<uint2>(bfloat4(a)), as_type<uint2>(bfloat4(b)));
     }
 }
+
+#include "qwen4_vision.metal"

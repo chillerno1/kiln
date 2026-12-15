@@ -41,6 +41,8 @@ pub const EngineConfig = struct {
     prefix_cache_entries: usize = 0,
     /// Optional explicit total UMA budget cap in bytes (e.g. from `--memory-cap-mib`).
     memory_cap_bytes: ?u64 = null,
+    /// UMA bytes held back for a lazily loaded vision tower (`vision.reserveBytes`); 0 when vision is off.
+    reserve_vision_bytes: u64 = 0,
 };
 
 /// Callback invoked before returning `error.OutOfKvBlocks` so a `PrefixStateCache` can evict LRU entries on demand.
@@ -55,6 +57,16 @@ pub const ForwardOpts = struct {
     state_dst_bank: u1 = 0,
     capture_dflash_taps: bool = false,
     capture_mtp_hidden: bool = false,
+    /// `[n_vis, 2048]` BF16 vision embeddings scattered over `<|image_pad|>` rows after the
+    /// embedding lookup (`vis_rows_buf[r] >= 0`); `null` keeps the text-only path untouched.
+    vis_emb: ?*metal.Q4MetalBuf = null,
+};
+
+/// Vision rows for `prefillSlotEx`: `rows[i]` is the embedding row in `emb` for prompt token `i`
+/// (`-1` for text tokens).
+pub const PrefillVision = struct {
+    emb: *metal.Q4MetalBuf,
+    rows: []const i32,
 };
 
 const PendingRollback = struct {
@@ -123,6 +135,7 @@ const KernelIds = struct {
     hc_up_combine_nax: c_int,
     hc_up_combine_decode: c_int,
     hc_inject: c_int,
+    vis_inject: c_int,
     hc_inject_rms: c_int,
     ple_gate: c_int,
     ple_conv_add: c_int,
@@ -197,6 +210,7 @@ const KernelIds = struct {
             .hc_up_combine_nax = try req(ctx, "q4_hc_up_combine_nax"),
             .hc_up_combine_decode = try req(ctx, "q4_hc_up_combine_decode"),
             .hc_inject = try req(ctx, "q4_hc_inject"),
+            .vis_inject = try req(ctx, "q4_vis_embed_inject"),
             .hc_inject_rms = try req(ctx, "q4_hc_inject_rms"),
             .ple_gate = try req(ctx, "q4_ple_gate"),
             .ple_conv_add = try req(ctx, "q4_ple_dilated_conv_add"),
@@ -385,6 +399,13 @@ pub const Engine = struct {
     argmax_idx_buf: *metal.Q4MetalBuf, // [max_slots, 256] U32
     argmax_buf: *metal.Q4MetalBuf, // [max_slots] U32
 
+    // 3-D M-RoPE: per-slot image span table + host span counts (`mrope_active_slots > 0` enables
+    // the table lookup in the QSA rope kernels; text-only traffic keeps the 1-D path).
+    mrope_tbl_buf: *metal.Q4MetalBuf, // [max_slots, Q4_MROPE_ROW] uint4
+    vis_rows_buf: *metal.Q4MetalBuf, // [max_rows] I32 vision embedding row per prefill row (-1 = text)
+    slot_mrope_spans: []u8,
+    mrope_active_slots: u32 = 0,
+
     pub fn estimateRuntimeScratchBytes(ms: usize, mr: usize, max_blocks_per_seq: u32, reserve_mtp: bool) u64 {
         return estimateRuntimeScratchBytesEx(ms, mr, max_blocks_per_seq, !reserve_mtp, reserve_mtp);
     }
@@ -520,7 +541,7 @@ pub const Engine = struct {
                 effective_cfg.prefix_cache_entries,
             );
             const recurrent_reserve: u64 = @as(u64, gdn_ssm_bytes + gdn_conv_bytes + ple_conv_bytes) * 2;
-            const reserved: u64 = @as(u64, loaded.mapped_len) +| recurrent_reserve +| scratch_reserve +| prefix_reserve;
+            const reserved: u64 = @as(u64, loaded.mapped_len) +| recurrent_reserve +| scratch_reserve +| prefix_reserve +| effective_cfg.reserve_vision_bytes;
             effective_cfg.total_kv_blocks = try sched_mod.BatchScheduler.computeCheckedTotalKvBlocks(
                 effective_cfg.total_kv_blocks,
                 effective_cfg.max_seq_len,
@@ -543,6 +564,9 @@ pub const Engine = struct {
         const slot_state_bank = try allocator.alloc(u1, ms);
         errdefer allocator.free(slot_state_bank);
         @memset(slot_state_bank, 0);
+        const slot_mrope_spans = try allocator.alloc(u8, ms);
+        errdefer allocator.free(slot_mrope_spans);
+        @memset(slot_mrope_spans, 0);
 
         const logit_rows: usize = @max(ms, max_spec_verify);
 
@@ -661,6 +685,10 @@ pub const Engine = struct {
             .argmax_val_buf = try allocS(ctx, &tracked, &n_tracked, logit_rows * 256 * 4),
             .argmax_idx_buf = try allocS(ctx, &tracked, &n_tracked, logit_rows * 256 * 4),
             .argmax_buf = try allocS(ctx, &tracked, &n_tracked, logit_rows * 4),
+
+            .mrope_tbl_buf = try allocZ(ctx, &tracked, &n_tracked, ms * metal.Q4_MROPE_ROW * @sizeOf(metal.Q4MropeSpan)),
+            .vis_rows_buf = try allocS(ctx, &tracked, &n_tracked, mr * 4),
+            .slot_mrope_spans = slot_mrope_spans,
         };
         committed = true;
         return self;
@@ -796,10 +824,11 @@ pub const Engine = struct {
             self.moe_partial_out_buf,  self.moe_sh_g_buf,        self.moe_sh_u_buf,
             self.moe_sh_act_buf,       self.moe_sh_out_buf,      self.moe_sh_gate_buf,
             self.logits_buf,           self.argmax_val_buf,      self.argmax_idx_buf,
-            self.argmax_buf,
+            self.argmax_buf,           self.mrope_tbl_buf,       self.vis_rows_buf,
         };
         for (bufs) |b| metal.q4_metal_buf_free(b);
         self.allocator.free(self.slot_state_bank);
+        self.allocator.free(self.slot_mrope_spans);
         self.scheduler.deinit();
         self.weights.deinit();
         metal.q4_metal_free(self.ctx);
@@ -879,7 +908,48 @@ pub const Engine = struct {
     /// Clear a slot's persistent GDN FP32 states, GDN/PLE conv states (both banks), and release KV blocks.
     pub fn resetSlot(self: *Engine, slot_id: u16) void {
         self.zeroSlotRecurrentAndSpecState(slot_id);
+        self.clearSlotMrope(slot_id);
         self.scheduler.releaseSlot(slot_id);
+    }
+
+    /// Install the 3-D M-RoPE image spans of the request owning `slot_id` (sorted by `kv_start`).
+    /// Must run before any forward on the slot (prefix restore, prefill, MTP boundary patch).
+    pub fn setSlotMrope(self: *Engine, slot_id: u16, spans: []const metal.Q4MropeSpan) !void {
+        if (spans.len > metal.Q4_MROPE_MAX_SPANS) return error.TooManyImages;
+        self.clearSlotMrope(slot_id);
+        if (spans.len == 0) return;
+        const row = self.mropeRow(slot_id);
+        row[0] = .{ .kv_start = @intCast(spans.len) };
+        @memcpy(row[1 .. 1 + spans.len], spans);
+        self.slot_mrope_spans[slot_id] = @intCast(spans.len);
+        self.mrope_active_slots += 1;
+    }
+
+    pub fn clearSlotMrope(self: *Engine, slot_id: u16) void {
+        if (self.slot_mrope_spans[slot_id] == 0) return;
+        const row = self.mropeRow(slot_id);
+        @memset(row, .{});
+        self.slot_mrope_spans[slot_id] = 0;
+        self.mrope_active_slots -= 1;
+    }
+
+    pub fn slotMropeSpans(self: *const Engine, slot_id: u16) []const metal.Q4MropeSpan {
+        const n = self.slot_mrope_spans[slot_id];
+        return self.mropeRowConst(slot_id)[1 .. 1 + @as(usize, n)];
+    }
+
+    fn mropeRow(self: *Engine, slot_id: u16) []metal.Q4MropeSpan {
+        const base: [*]metal.Q4MropeSpan = @ptrCast(@alignCast(metal.q4_metal_buf_ptr(self.mrope_tbl_buf).?));
+        return base[@as(usize, slot_id) * metal.Q4_MROPE_ROW ..][0..metal.Q4_MROPE_ROW];
+    }
+
+    fn mropeRowConst(self: *const Engine, slot_id: u16) []const metal.Q4MropeSpan {
+        const base: [*]const metal.Q4MropeSpan = @ptrCast(@alignCast(metal.q4_metal_buf_ptr(self.mrope_tbl_buf).?));
+        return base[@as(usize, slot_id) * metal.Q4_MROPE_ROW ..][0..metal.Q4_MROPE_ROW];
+    }
+
+    inline fn mropeEnabled(self: *const Engine) bool {
+        return self.mrope_active_slots > 0;
     }
 
     pub fn syncSlotBlockTable(self: *Engine, slot_id: u16) void {
@@ -1802,6 +1872,7 @@ pub const Engine = struct {
             .rope_theta = Arch.rope_theta,
             .eps = Arch.rms_norm_eps,
             .kv_mode = kv_mode,
+            .mrope = @intFromBool(self.mropeEnabled()),
         };
         metal.q4_metal_set_buf(self.ctx, self.qsa_qproj_buf, 0, 0);
         metal.q4_metal_set_buf(self.ctx, self.qsa_kproj_buf, 0, 1);
@@ -1816,6 +1887,7 @@ pub const Engine = struct {
         metal.q4_metal_set_buf(self.ctx, pos_buf, pos_off, 10);
         metal.q4_metal_set_buf(self.ctx, self.block_tables, 0, 11);
         metal.q4_metal_set_bytes(self.ctx, &p_prep, @sizeOf(metal.Q4QsaPrepParams), 12);
+        metal.q4_metal_set_buf(self.ctx, self.mrope_tbl_buf, 0, 13);
         metal.q4_metal_dispatch_threadgroups(self.ctx, self.k.qsa_prep, Arch.qsa_num_heads + Arch.qsa_num_kv_heads, M, 1, 32, 1, 1);
 
         const p_idx = metal.Q4QsaIdxParams{
@@ -1828,7 +1900,8 @@ pub const Engine = struct {
             .max_blocks_per_seq = self.max_blocks_per_seq,
             .rope_theta = Arch.rope_theta,
             .eps = Arch.rms_norm_eps,
-            .flags = if (self.cfg.exec_mode == .bit_locked) 1 else 0,
+            .flags = (if (self.cfg.exec_mode == .bit_locked) @as(u32, 1) else 0) |
+                (if (self.mropeEnabled()) metal.Q4_IDX_FLAG_MROPE else 0),
         };
         metal.q4_metal_set_buf(self.ctx, self.qsa_idx_qk_buf, 0, 0);
         metal.q4_metal_set_buf(self.ctx, wb, @intCast(qsa.idx_q_ln.off), 1);
@@ -1838,6 +1911,7 @@ pub const Engine = struct {
         metal.q4_metal_set_buf(self.ctx, pos_buf, pos_off, 5);
         metal.q4_metal_set_buf(self.ctx, self.block_tables, 0, 6);
         metal.q4_metal_set_bytes(self.ctx, &p_idx, @sizeOf(metal.Q4QsaIdxParams), 7);
+        metal.q4_metal_set_buf(self.ctx, self.mrope_tbl_buf, 0, 8);
         metal.q4_metal_dispatch_threadgroups(self.ctx, self.k.qsa_idx1, M, 1, 1, 128, 1, 1);
 
         metal.q4_metal_set_buf(self.ctx, idx_raw_k, idx_raw_off, 0);
@@ -1847,6 +1921,7 @@ pub const Engine = struct {
         metal.q4_metal_set_buf(self.ctx, pos_buf, pos_off, 4);
         metal.q4_metal_set_buf(self.ctx, self.block_tables, 0, 5);
         metal.q4_metal_set_bytes(self.ctx, &p_idx, @sizeOf(metal.Q4QsaIdxParams), 6);
+        metal.q4_metal_set_buf(self.ctx, self.mrope_tbl_buf, 0, 7);
         metal.q4_metal_dispatch_threadgroups(self.ctx, self.k.qsa_idx2, M, 1, 1, 32, 1, 1);
 
         const is_dense_only = (max_pos + 1 <= Arch.indexer_budget);
@@ -2199,6 +2274,7 @@ pub const Engine = struct {
         metal.q4_metal_set_buf(self.ctx, self.hyper_buf, 0, 4);
         metal.q4_metal_set_bytes(self.ctx, &p_emb, @sizeOf(metal.Q4EmbedParams), 5);
         metal.q4_metal_dispatch_threadgroups(self.ctx, self.k.embed_tile, M, 1, 1, 256, 1, 1);
+        if (opts.vis_emb) |vis_buf| self.encodeVisInject(vis_buf, self.hyper_buf, M, Arch.hc_count);
 
         // 1..40 Decoder Layers (with fused `hc_inject_rms` across 79 HC boundaries; Layer 0 kept in BF16 per Trap #9!)
         var normed_ready = false;
@@ -2367,6 +2443,7 @@ pub const Engine = struct {
         M: u32,
         max_pos: u32,
         emit_draft_off: ?usize,
+        vis_emb: ?*metal.Q4MetalBuf,
     ) void {
         const m = &(self.mtp.?);
         const mw = &m.weights;
@@ -2388,6 +2465,7 @@ pub const Engine = struct {
         metal.q4_metal_set_buf(self.ctx, m.emb_buf, 0, 4);
         metal.q4_metal_set_bytes(self.ctx, &p_emb, @sizeOf(metal.Q4EmbedParams), 5);
         metal.q4_metal_dispatch_threadgroups(self.ctx, self.k.embed_tile, M, 1, 1, 256, 1, 1);
+        if (vis_emb) |vis_buf| self.encodeVisInject(vis_buf, m.emb_buf, M, 1);
 
         // 2. GemmaRMSNorm(emb) [M, 2048] -> fc_embedding -> `m.emb_fc_buf` [M, 2048]
         const p_rms_e = metal.Q4RmsNormParams{
@@ -2474,6 +2552,33 @@ pub const Engine = struct {
         }
     }
 
+    /// Writes `vis_rows_buf[i] = rows[offset + i + shift]` (`-1` past the prompt) for one prefill
+    /// chunk; returns true when the chunk touches an image row.
+    fn stageVisRows(self: *Engine, rows: []const i32, offset: usize, chunk: usize, total: usize, shift: usize) bool {
+        const rows_p: [*]i32 = @ptrCast(@alignCast(metal.q4_metal_buf_ptr(self.vis_rows_buf).?));
+        var any = false;
+        for (0..chunk) |i| {
+            const j = offset + i + shift;
+            const r: i32 = if (j < total) rows[j] else -1;
+            rows_p[i] = r;
+            any = any or (r >= 0);
+        }
+        return any;
+    }
+
+    /// Scatter `[n_vis, 2048]` vision embeddings over rows with `vis_rows_buf[r] >= 0` in `dst`
+    /// (`[M, hc, 2048]`, every HC stream receives the same embedding like `mx.tile`).
+    fn encodeVisInject(self: *const Engine, vis_buf: *metal.Q4MetalBuf, dst: *metal.Q4MetalBuf, M: u32, hc: u32) void {
+        metal.q4_metal_barrier(self.ctx);
+        const p = metal.Q4VisInjectParams{ .n_tokens = M, .hidden_size = Arch.hidden_size, .hc_count = hc };
+        metal.q4_metal_set_buf(self.ctx, self.vis_rows_buf, 0, 0);
+        metal.q4_metal_set_buf(self.ctx, vis_buf, 0, 1);
+        metal.q4_metal_set_buf(self.ctx, dst, 0, 2);
+        metal.q4_metal_set_bytes(self.ctx, &p, @sizeOf(metal.Q4VisInjectParams), 3);
+        metal.q4_metal_dispatch_threadgroups(self.ctx, self.k.vis_inject, M, 1, 1, 256, 1, 1);
+        metal.q4_metal_barrier(self.ctx);
+    }
+
     pub const StepResult = struct {
         next_token: u32,
         gpu_ms: f64,
@@ -2482,7 +2587,14 @@ pub const Engine = struct {
     /// Prefill a prompt of arbitrary length on `slot_id` in chunks of `cfg.prefill_chunk`.
     /// Returns the greedy next token predicted from the final prompt position and total GPU ms.
     pub fn prefillSlot(self: *Engine, slot_id: u16, tokens: []const u32) !StepResult {
+        return self.prefillSlotEx(slot_id, tokens, null);
+    }
+
+    /// `prefillSlot` with optional vision embeddings injected at `<|image_pad|>` rows (target
+    /// forward and the shifted MTP pass). The slot's M-RoPE spans must already be installed.
+    pub fn prefillSlotEx(self: *Engine, slot_id: u16, tokens: []const u32, vis: ?PrefillVision) !StepResult {
         if (tokens.len == 0) return error.EmptyPrompt;
+        if (vis) |v| if (v.rows.len != tokens.len) return error.InvalidVisionRows;
 
         // Guard: flush any active slot's deferred rollback / DFlash2 taps / MTP extend before
         // `prefillSlot` overwrites shared staging and tap buffers!
@@ -2525,6 +2637,7 @@ pub const Engine = struct {
                 sl_p[i] = slot_id;
                 pos_p[i] = chunk_start_pos + @as(u32, @intCast(i));
             }
+            const vis_main: ?*metal.Q4MetalBuf = if (vis) |v| (if (self.stageVisRows(v.rows, offset, chunk, tokens.len, 0)) v.emb else null) else null;
             // Multi-threaded CPU Host-PLE gather (`4 KiB/token` from zero-VRAM host `mmap`!)
             try self.weights.ple_host.gatherBatchSeqBf16(
                 self.allocator,
@@ -2543,6 +2656,7 @@ pub const Engine = struct {
                 .state_dst_bank = bank,
                 .capture_dflash_taps = need_df_chunk,
                 .capture_mtp_hidden = has_mtp,
+                .vis_emb = vis_main,
             });
             if (need_df_chunk) {
                 if (self.dflash2) |*df| {
@@ -2569,6 +2683,7 @@ pub const Engine = struct {
                     sl_p[i] = slot_id;
                     pos_p[i] = chunk_start_pos + @as(u32, @intCast(i)) + pos_off_u;
                 }
+                const vis_mtp: ?*metal.Q4MetalBuf = if (vis) |v| (if (self.stageVisRows(v.rows, offset, chunk, tokens.len, 1)) v.emb else null) else null;
                 metal.q4_metal_begin(self.ctx, 0);
                 self.encodeMtpForward(
                     self.token_ids_buf,
@@ -2582,6 +2697,7 @@ pub const Engine = struct {
                     @intCast(chunk),
                     max_pos + pos_off_u,
                     if (is_last) 0 else null,
+                    vis_mtp,
                 );
                 total_ms += metal.q4_metal_commit_wait(self.ctx);
                 if (is_last) {
@@ -2903,6 +3019,7 @@ pub const Engine = struct {
                     pe_len,
                     pe_pos + pe_len - 1 + pos_off_u,
                     null,
+                    null,
                 );
                 m.pending_extend_len = 0;
             }
@@ -2983,6 +3100,7 @@ pub const Engine = struct {
                     pe_len,
                     pe_pos + pe_len - 1 + pos_off_u,
                     0,
+                    null,
                 );
                 m.pending_extend_len = 0;
             }
@@ -3000,6 +3118,7 @@ pub const Engine = struct {
                     1,
                     step_pos,
                     k * 4,
+                    null,
                 );
             }
             draft_ms = metal.q4_metal_commit_wait(self.ctx);
@@ -3134,6 +3253,7 @@ pub const Engine = struct {
                     pe_len,
                     pe_pos + pe_len - 1 + pos_off_u,
                     null,
+                    null,
                 );
                 _ = metal.q4_metal_commit_wait(self.ctx);
                 m.pending_extend_len = 0;
@@ -3177,6 +3297,7 @@ pub const Engine = struct {
             0,
             1,
             mtp_pos,
+            null,
             null,
         );
         _ = metal.q4_metal_commit_wait(self.ctx);
@@ -3561,6 +3682,7 @@ pub const Engine = struct {
                 metal.q4_metal_set_buf(self.ctx, self.token_pos_buf, 0, 10);
                 metal.q4_metal_set_buf(self.ctx, self.block_tables, 0, 11);
                 metal.q4_metal_set_bytes(self.ctx, &p_prep, @sizeOf(metal.Q4QsaPrepParams), 12);
+                metal.q4_metal_set_buf(self.ctx, self.mrope_tbl_buf, 0, 13);
                 metal.q4_metal_dispatch_threadgroups(self.ctx, self.k.qsa_prep, Arch.qsa_num_heads + Arch.qsa_num_kv_heads, rows, 1, 32, 1, 1);
 
                 const p_idx = metal.Q4QsaIdxParams{
@@ -3583,6 +3705,7 @@ pub const Engine = struct {
                 metal.q4_metal_set_buf(self.ctx, self.token_pos_buf, 0, 5);
                 metal.q4_metal_set_buf(self.ctx, self.block_tables, 0, 6);
                 metal.q4_metal_set_bytes(self.ctx, &p_idx, @sizeOf(metal.Q4QsaIdxParams), 7);
+                metal.q4_metal_set_buf(self.ctx, self.mrope_tbl_buf, 0, 8);
                 metal.q4_metal_dispatch_threadgroups(self.ctx, self.k.qsa_idx1, rows, 1, 1, 128, 1, 1);
 
                 metal.q4_metal_set_buf(self.ctx, self.qsa_idx_raw_k, idx_raw_off, 0);
@@ -3592,6 +3715,7 @@ pub const Engine = struct {
                 metal.q4_metal_set_buf(self.ctx, self.token_pos_buf, 0, 4);
                 metal.q4_metal_set_buf(self.ctx, self.block_tables, 0, 5);
                 metal.q4_metal_set_bytes(self.ctx, &p_idx, @sizeOf(metal.Q4QsaIdxParams), 6);
+                metal.q4_metal_set_buf(self.ctx, self.mrope_tbl_buf, 0, 7);
                 metal.q4_metal_dispatch_threadgroups(self.ctx, self.k.qsa_idx2, rows, 1, 1, 32, 1, 1);
 
                 const is_dense_only = (max_pos + 1 <= Arch.indexer_budget);

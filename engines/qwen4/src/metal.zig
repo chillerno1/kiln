@@ -119,7 +119,7 @@ pub const Q4QsaPrepParams = extern struct {
     rope_theta: f32,
     eps: f32,
     kv_mode: u32 = 0,
-    _pad0: u32 = 0,
+    mrope: u32 = 0,
     _pad1: u32 = 0,
 };
 
@@ -307,6 +307,76 @@ pub const Q4DflashWalkParams = extern struct {
     rank: u32,
     anchor_token: u32,
 };
+
+/// 3-D interleaved M-RoPE span (mirrors `Q4MropeSpan` in `kernel_abi.h`).
+pub const Q4MropeSpan = extern struct {
+    kv_start: u32 = 0,
+    grid: u32 = 0,
+    rope_start: u32 = 0,
+    delta_after: i32 = 0,
+};
+pub const Q4_MROPE_MAX_SPANS: u32 = 64;
+pub const Q4_MROPE_ROW: u32 = Q4_MROPE_MAX_SPANS + 1;
+pub const Q4_IDX_FLAG_MROPE: u32 = 2;
+
+pub const Q4VisPatchParams = extern struct {
+    n_patches: u32,
+    hidden: u32,
+    _pad0: u32 = 0,
+    _pad1: u32 = 0,
+};
+
+pub const Q4VisLnParams = extern struct {
+    rows: u32,
+    dim: u32,
+    add_residual: u32,
+    eps: f32,
+};
+
+pub const Q4VisRopeParams = extern struct {
+    n_patches: u32,
+    n_heads: u32,
+    head_dim: u32,
+    pad_dim: u32,
+    grid_w: u32,
+    theta: f32,
+    _pad0: u32 = 0,
+    _pad1: u32 = 0,
+};
+
+pub const Q4VisAttnParams = extern struct {
+    n_tokens: u32,
+    n_heads: u32,
+    head_dim: u32,
+    pad_dim: u32,
+    scale: f32,
+    _pad0: u32 = 0,
+    _pad1: u32 = 0,
+    _pad2: u32 = 0,
+};
+
+pub const Q4VisGeluParams = extern struct {
+    n_elems: u32,
+    mode: u32,
+    _pad0: u32 = 0,
+    _pad1: u32 = 0,
+};
+
+pub const Q4VisInjectParams = extern struct {
+    n_tokens: u32,
+    hidden_size: u32,
+    hc_count: u32,
+    _pad0: u32 = 0,
+};
+
+/// Shared `kiln_gemm_*_nax` params (mirrors `KilnGemmParams` in `core/metal/kiln_abi.h`).
+pub const KilnGemmParams = extern struct {
+    M: u32,
+    N: u32,
+    K: u32,
+    flags: u32,
+};
+pub const KILN_GEMM_BIAS: u32 = 1;
 
 pub const Q4PipelineInfo = extern struct {
     max_threads_per_threadgroup: u32,

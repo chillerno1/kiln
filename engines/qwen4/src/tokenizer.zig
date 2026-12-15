@@ -13,6 +13,9 @@ pub const SpecialTokens = struct {
     pub const think_start: u32 = 248_068;
     pub const think_end: u32 = 248_069;
     pub const mask_token: u32 = 248_077;
+    pub const vision_start: u32 = 248_053;
+    pub const vision_end: u32 = 248_054;
+    pub const image_pad: u32 = 248_056;
 };
 
 pub const ReasoningEffort = enum {
@@ -53,12 +56,29 @@ pub const ToolCall = struct {
     arguments_json: []const u8,
 };
 
+/// One part of a multimodal message (`encoding_qwen4.py:_render_content` order).
+pub const ContentPart = union(enum) {
+    /// Data text, encoded as its own segment with `allow_special = false`.
+    text: []const u8,
+    /// Image rendered as `<|vision_start|>` + `n_tokens` x `<|image_pad|>` + `<|vision_end|>`
+    /// (the processor's pad expansion, `grid_thw.prod() // merge_size**2`).
+    image: struct { index: u32, n_tokens: u32 },
+};
+
+/// Where an image's `<|image_pad|>` run starts in the encoded prompt.
+pub const ImagePlacement = struct {
+    token_start: u32,
+    image_index: u32,
+};
+
 pub const ChatMessage = struct {
     role: []const u8,
     content: []const u8,
     reasoning_content: ?[]const u8 = null,
     tool_calls: []const ToolCall = &.{},
     tool_call_id: ?[]const u8 = null,
+    /// Multimodal content; when set it replaces `content` (text-only requests leave it null).
+    parts: ?[]const ContentPart = null,
 };
 
 const CharClass = enum(u3) {
@@ -177,7 +197,7 @@ inline fn classifyCodepoint(cp: u21) CharClass {
             hi = mid;
         }
     }
-    return @enumFromInt(@as(u3, @intCast(unicode_runs[lo] & 0x7)));
+    return @fromBackingInt(@intCast(@as(u3, @intCast(unicode_runs[lo] & 0x7))));
 }
 
 inline fn isLetter(cls: CharClass) bool {
@@ -637,6 +657,73 @@ pub const Tokenizer = struct {
         effort: ReasoningEffort,
         add_generation_prompt: bool,
     ) ![]u32 {
+        return self.encodeChatMultimodal(allocator, messages, tools_json, effort, add_generation_prompt, null);
+    }
+
+    /// Renders one message body: plain `content`, or multimodal `parts` (each text part is its own
+    /// data segment; images expand to their pad runs and are recorded in `placements`).
+    fn appendMessageBody(
+        self: *const Tokenizer,
+        allocator: Allocator,
+        m: ChatMessage,
+        trim_outer: bool,
+        out: *std.ArrayList(u32),
+        placements: ?*std.ArrayList(ImagePlacement),
+    ) !void {
+        const parts = m.parts orelse {
+            const body = if (trim_outer) std.mem.trim(u8, m.content, " \t\r\n") else m.content;
+            return self.appendEncodedSegment(allocator, body, false, out);
+        };
+        // Assistant history: like `encoding_qwen4.py`, strip only the outer data-text boundaries,
+        // stopping at the first media part (whitespace-only edge parts are emptied, not dropped).
+        const ws = " \t\r\n";
+        const segs = try allocator.alloc([]const u8, parts.len);
+        defer allocator.free(segs);
+        for (parts, 0..) |p, i| segs[i] = switch (p) {
+            .text => |t| t,
+            .image => "",
+        };
+        if (trim_outer) {
+            for (parts, 0..) |p, i| {
+                if (p == .image) break;
+                if (segs[i].len == 0) continue;
+                segs[i] = std.mem.trimStart(u8, segs[i], ws);
+                if (segs[i].len > 0) break;
+            }
+            var i = parts.len;
+            while (i > 0) {
+                i -= 1;
+                if (parts[i] == .image) break;
+                if (segs[i].len == 0) continue;
+                segs[i] = std.mem.trimEnd(u8, segs[i], ws);
+                if (segs[i].len > 0) break;
+            }
+        }
+        for (parts, 0..) |p, i| switch (p) {
+            .text => try self.appendEncodedSegment(allocator, segs[i], false, out),
+            .image => |img| {
+                try out.append(allocator, SpecialTokens.vision_start);
+                if (placements) |pl| try pl.append(allocator, .{
+                    .token_start = @intCast(out.items.len),
+                    .image_index = img.index,
+                });
+                try out.appendNTimes(allocator, SpecialTokens.image_pad, img.n_tokens);
+                try out.append(allocator, SpecialTokens.vision_end);
+            },
+        };
+    }
+
+    /// `encodeChatWithTools` with multimodal `ChatMessage.parts`; image pad runs are appended to
+    /// `placements` in prompt order.
+    pub fn encodeChatMultimodal(
+        self: *const Tokenizer,
+        allocator: Allocator,
+        messages: []const ChatMessage,
+        tools_json: []const []const u8,
+        effort: ReasoningEffort,
+        add_generation_prompt: bool,
+        placements: ?*std.ArrayList(ImagePlacement),
+    ) ![]u32 {
         var out: std.ArrayList(u32) = .empty;
         errdefer out.deinit(allocator);
 
@@ -678,15 +765,15 @@ pub const Tokenizer = struct {
             const role = if (std.mem.eql(u8, m.role, "developer")) "system" else m.role;
             if (std.mem.eql(u8, role, "system")) {
                 try self.appendEncodedSegment(allocator, "<|im_start|>system\n", true, &out);
-                try self.appendEncodedSegment(allocator, m.content, false, &out);
+                try self.appendMessageBody(allocator, m, false, &out, placements);
                 try self.appendEncodedSegment(allocator, "<|im_end|>\n", true, &out);
             } else if (std.mem.eql(u8, role, "user")) {
                 try self.appendEncodedSegment(allocator, "<|im_start|>user\n", true, &out);
-                try self.appendEncodedSegment(allocator, m.content, false, &out);
+                try self.appendMessageBody(allocator, m, false, &out, placements);
                 try self.appendEncodedSegment(allocator, "<|im_end|>\n", true, &out);
             } else if (std.mem.eql(u8, role, "tool")) {
                 try self.appendEncodedSegment(allocator, "<|im_start|>tool\n", true, &out);
-                try self.appendEncodedSegment(allocator, m.content, false, &out);
+                try self.appendMessageBody(allocator, m, false, &out, placements);
                 try self.appendEncodedSegment(allocator, "\n<|im_end|>\n", true, &out);
             } else if (std.mem.eql(u8, role, "assistant")) {
                 try self.appendEncodedSegment(allocator, "<|im_start|>assistant\n", true, &out);
@@ -696,8 +783,7 @@ pub const Tokenizer = struct {
                     try self.appendEncodedSegment(allocator, trimmed_rc, false, &out);
                 }
                 try self.appendEncodedSegment(allocator, "</think>", true, &out);
-                const trimmed = std.mem.trim(u8, m.content, " \t\r\n");
-                try self.appendEncodedSegment(allocator, trimmed, false, &out);
+                try self.appendMessageBody(allocator, m, true, &out, placements);
                 for (m.tool_calls) |tc| {
                     try self.appendEncodedSegment(allocator, "<tool_call>\n", true, &out);
                     const body = try formatQwenToolCallBody(allocator, tc.name, tc.arguments_json);
@@ -1005,16 +1091,83 @@ test "Qwen4 Tokenizer matches official tiktoken reference vectors bit-for-bit" {
     const ids_off = try tok.encodeChat(allocator, &chat_msgs, .off, true);
     defer allocator.free(ids_off);
     try std.testing.expectEqualSlices(u32, &.{
-        248045, 8678,   198,  24342, 286,  4879, 369,   716,   310,  974,   13,     248046, 198,
-        248045, 846,    198,  3710,  369,  220,  16,    22,    348,  220,   17,     18,     30,
-        37681,  79790,  316,  6018,  91,   13867, 248046, 198,  248045, 74455, 198, 248068, 248069,
+        248045, 8678,  198, 24342, 286, 4879,  369,    716, 310,    974,   13,  248046, 198,
+        248045, 846,   198, 3710,  369, 220,   16,     22,  348,    220,   17,  18,     30,
+        37681,  79790, 316, 6018,  91,  13867, 248046, 198, 248045, 74455, 198, 248068, 248069,
     }, ids_off);
 
     const ids_high = try tok.encodeChat(allocator, &chat_msgs, .high, true);
     defer allocator.free(ids_high);
     try std.testing.expectEqualSlices(u32, &.{
-        248045, 8678,   198,  24342, 286,  4879, 369,   716,   310,  1496,  13,     248046, 198,
-        248045, 846,    198,  3710,  369,  220,  16,    22,    348,  220,   17,     18,     30,
-        37681,  79790,  316,  6018,  91,   13867, 248046, 198,  248045, 74455, 198, 248068,
+        248045, 8678,  198, 24342, 286, 4879,  369,    716, 310,    1496,  13,  248046, 198,
+        248045, 846,   198, 3710,  369, 220,   16,     22,  348,    220,   17,  18,     30,
+        37681,  79790, 316, 6018,  91,  13867, 248046, 198, 248045, 74455, 198, 248068,
     }, ids_high);
+}
+
+test "Qwen4 multimodal chat encoding expands image pads and records placements" {
+    const allocator = std.testing.allocator;
+    const model_dir_z = getenv("QWEN4MAX_MODEL_DIR") orelse return;
+    const model_dir = std.mem.span(model_dir_z);
+    var tik_buf: [4096]u8 = undefined;
+    const tik_path = try safetensors.joinPathBuf(model_dir, "tiktoken.model", &tik_buf);
+    if (!safetensors.fileExists(tik_path)) return;
+
+    var tok = try Tokenizer.loadFromModelDir(allocator, model_dir);
+    defer tok.deinit();
+
+    // Vision delimiters resolve to the ids the engine injects at.
+    const delim = try tok.encode(allocator, "<|vision_start|><|image_pad|><|vision_end|>", true);
+    defer allocator.free(delim);
+    try std.testing.expectEqualSlices(u32, &.{ SpecialTokens.vision_start, SpecialTokens.image_pad, SpecialTokens.vision_end }, delim);
+    // Data text can never smuggle a pad token.
+    const lit = try tok.encode(allocator, "<|image_pad|>", false);
+    defer allocator.free(lit);
+    for (lit) |t| try std.testing.expect(t != SpecialTokens.image_pad);
+
+    const parts = [_]ContentPart{
+        .{ .text = "Describe" },
+        .{ .image = .{ .index = 0, .n_tokens = 4 } },
+        .{ .text = " this." },
+    };
+    const mm_msgs = [_]ChatMessage{.{ .role = "user", .content = "", .parts = &parts }};
+    var placements: std.ArrayList(ImagePlacement) = .empty;
+    defer placements.deinit(allocator);
+    const mm = try tok.encodeChatMultimodal(allocator, &mm_msgs, &.{}, .low, true, &placements);
+    defer allocator.free(mm);
+
+    // Reference: per-segment encoding as in `encoding_qwen4.py:_render_content`.
+    var want: std.ArrayList(u32) = .empty;
+    defer want.deinit(allocator);
+    const head = try tok.encodeChat(allocator, &.{}, .low, false);
+    defer allocator.free(head);
+    try want.appendSlice(allocator, head);
+    const user_hdr = try tok.encode(allocator, "<|im_start|>user\n", true);
+    defer allocator.free(user_hdr);
+    try want.appendSlice(allocator, user_hdr);
+    const t1 = try tok.encode(allocator, "Describe", false);
+    defer allocator.free(t1);
+    try want.appendSlice(allocator, t1);
+    try want.append(allocator, SpecialTokens.vision_start);
+    const pad_start: u32 = @intCast(want.items.len);
+    try want.appendNTimes(allocator, SpecialTokens.image_pad, 4);
+    try want.append(allocator, SpecialTokens.vision_end);
+    const t2 = try tok.encode(allocator, " this.", false);
+    defer allocator.free(t2);
+    try want.appendSlice(allocator, t2);
+    const tail = try tok.encode(allocator, "<|im_end|>\n<|im_start|>assistant\n<think>", true);
+    defer allocator.free(tail);
+    try want.appendSlice(allocator, tail);
+    try std.testing.expectEqualSlices(u32, want.items, mm);
+    try std.testing.expectEqual(@as(usize, 1), placements.items.len);
+    try std.testing.expectEqual(ImagePlacement{ .token_start = pad_start, .image_index = 0 }, placements.items[0]);
+
+    // Text-only messages (`parts == null`) are untouched by the multimodal path.
+    const txt_msgs = [_]ChatMessage{.{ .role = "user", .content = "Describe this." }};
+    const a = try tok.encodeChatWithTools(allocator, &txt_msgs, &.{}, .low, true);
+    defer allocator.free(a);
+    const b = try tok.encodeChatMultimodal(allocator, &txt_msgs, &.{}, .low, true, &placements);
+    defer allocator.free(b);
+    try std.testing.expectEqualSlices(u32, a, b);
+    try std.testing.expectEqual(@as(usize, 1), placements.items.len);
 }

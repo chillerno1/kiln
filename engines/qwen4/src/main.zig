@@ -14,6 +14,9 @@ pub const sampler = @import("sampler.zig");
 pub const prefix_cache = @import("prefix_cache.zig");
 pub const server = @import("server.zig");
 pub const engine = @import("engine.zig");
+pub const vision_preproc = @import("vision_preproc.zig");
+pub const vision = @import("vision.zig");
+pub const image_input = @import("image_input.zig");
 
 const stdout_print = std.debug.print;
 
@@ -649,6 +652,8 @@ fn runServe(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
     var default_effort: tokenizer.ReasoningEffort = .low;
     var bit_locked: bool = false;
     var rebuild_cache: bool = false;
+    var vision_arg: ?[]const u8 = null;
+    var max_image_tokens: u32 = vision_preproc.default_max_tokens;
 
     var i: usize = 2;
     while (i < args.len) : (i += 1) {
@@ -658,6 +663,12 @@ fn runServe(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
         } else if (std.mem.eql(u8, args[i], "--draft-model") and i + 1 < args.len) {
             i += 1;
             draft_arg = args[i];
+        } else if (std.mem.eql(u8, args[i], "--vision-model") and i + 1 < args.len) {
+            i += 1;
+            vision_arg = args[i];
+        } else if (std.mem.eql(u8, args[i], "--max-image-tokens") and i + 1 < args.len) {
+            i += 1;
+            max_image_tokens = try std.fmt.parseInt(u32, args[i], 10);
         } else if (std.mem.eql(u8, args[i], "--model-name") and i + 1 < args.len) {
             i += 1;
             model_name = args[i];
@@ -726,6 +737,9 @@ fn runServe(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
     var tok = try tokenizer.Tokenizer.loadFromModelDir(allocator, model_dir);
     defer tok.deinit();
 
+    const vision_dir = try vision.resolveDir(allocator, vision_arg, model_dir);
+    max_image_tokens = @max(max_image_tokens, 64);
+
     const blk_sz: u32 = @intCast(scheduler.kv_block_tokens);
     const blks_per_seq: u32 = (max_ctx + blk_sz - 1) / blk_sz;
     var eng = try engine.Engine.init(allocator, lib_path, model_dir, .{
@@ -741,8 +755,12 @@ fn runServe(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
         .reserve_dflash2 = (spec_mode == .dflash2),
         .reserve_mtp_kv = (spec_mode == .mtp),
         .prefix_cache_entries = prefix_entries,
+        .reserve_vision_bytes = if (vision_dir != null) vision.reserveBytes(max_image_tokens) else 0,
     });
     defer eng.deinit();
+
+    var tower: ?vision.Tower = if (vision_dir) |d| try vision.Tower.init(allocator, eng.ctx, d) else null;
+    defer if (tower) |*t| t.deinit();
 
     var draft_buf: [4096]u8 = undefined;
     if (spec_mode == .dflash2) {
@@ -774,9 +792,12 @@ fn runServe(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
         .default_top_k = default_top_k,
         .default_presence_penalty = default_presence_penalty,
         .default_effort = default_effort,
+        .vision = if (tower) |*t| t else null,
+        .max_image_tokens = max_image_tokens,
     }, &eng, &tok);
     defer srv.deinit();
 
+    if (tower != null) stdout_print("Vision tower: enabled (weights load on first image, max {d} tokens/image)\n", .{max_image_tokens});
     try srv.serve();
 }
 
@@ -788,7 +809,7 @@ fn printUsage() void {
         \\  bench-hw                                  Measure Metal 4.0 NAX BW, BF16 TFLOP/s, INT8 TOP/s
         \\  inspect     --model <dir>                 Inspect checkpoint GPU trunk vs Host-PLE split
         \\  generate    --model <dir> --prompt "..."  Run text generation (--spec off|dflash2|mtp, --kv-mode bf16|q8|q4, --verify-parity, --bit-locked)
-        \\  serve       --model <dir> [--port 8080]   OpenAI HTTP/SSE continuous-batching server (--max-batch, --ctx, --kv-mode, --spec, --prefix-cache)
+        \\  serve       --model <dir> [--port 8080]   OpenAI HTTP/SSE continuous-batching server (--max-batch, --ctx, --kv-mode, --spec, --prefix-cache, --vision-model off|auto|<dir>, --max-image-tokens)
         \\  bench-batch --model <dir> --batch 16      Benchmark C=1..256 continuous batching throughput (--kv-mode bf16|q8|q4)
         \\  profile     --model <dir> --ctx 512       Hardware GPU stage profiler (C=1, C=4, C=8, C=16, 512/2048 prefill)
         \\
@@ -863,5 +884,8 @@ test {
     _ = prefix_cache;
     _ = server;
     _ = engine;
+    _ = vision_preproc;
+    _ = vision;
+    _ = image_input;
     _ = @import("kernel_tests.zig");
 }

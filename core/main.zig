@@ -47,6 +47,7 @@ const help_text =
     \\             [--qwen4-prefill-mode int8|bf16] [--qwen4-prefill-chunk 4096]
     \\             [--qwen4-temperature 1.0] [--qwen4-top-p 0.95] [--qwen4-top-k 20]
     \\             [--qwen4-presence-penalty 0.0] [--qwen4-effort off|low|medium|high]
+    \\             [--qwen4-vision-model off|auto|DIR] [--qwen4-max-image-tokens 2048]
     \\             [--inkling-model DIR] [--inkling-model-id ID] [--inkling-kv q4|q8|bf16] [--inkling-ctx 1048576] [--inkling-prefix-cache 16]
     \\             [--audio-models-dir DIR] [--yue2-dir DIR] [--acemusic-dir DIR] [--loras-dir DIR]
     \\             [--codec-precision fast|fp32] [--yue2-quant auto|bf16|q8_0]
@@ -231,6 +232,10 @@ fn run(init: std.process.Init) !void {
                     ucfg.qwen4_presence_penalty = try std.fmt.parseFloat(f32, val);
                 } else if (std.mem.eql(u8, flag, "--qwen4-effort")) {
                     ucfg.qwen4_effort = qwen4_cli.tokenizer.ReasoningEffort.fromString(val) orelse return error.InvalidReasoningEffort;
+                } else if (std.mem.eql(u8, flag, "--qwen4-vision-model")) {
+                    ucfg.qwen4_vision_model = val;
+                } else if (std.mem.eql(u8, flag, "--qwen4-max-image-tokens")) {
+                    ucfg.qwen4_max_image_tokens = try std.fmt.parseInt(u32, val, 10);
                 } else if (std.mem.eql(u8, flag, "--inkling-model")) {
                     ucfg.inkling_model_dir = val;
                 } else if (std.mem.eql(u8, flag, "--inkling-model-id")) {

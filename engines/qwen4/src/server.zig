@@ -7,6 +7,10 @@ const engine_mod = @import("engine.zig");
 const sampler_mod = @import("sampler.zig");
 const prefix_mod = @import("prefix_cache.zig");
 const sched_mod = @import("scheduler.zig");
+const vision_mod = @import("vision.zig");
+const vp = @import("vision_preproc.zig");
+const image_input = @import("image_input.zig");
+const metal = @import("metal.zig");
 
 const log_print = std.debug.print;
 
@@ -23,6 +27,10 @@ pub const ServerConfig = struct {
     default_top_k: u32 = 20,
     default_presence_penalty: f32 = 0.0,
     default_effort: tokenizer.ReasoningEffort = .low,
+    /// Lazily-loaded vision tower (`null` = text-only checkpoint: image inputs return HTTP 400).
+    vision: ?*vision_mod.Tower = null,
+    /// Per-image merged-token budget (`smart_resize` max_pixels = tokens * 32 * 32).
+    max_image_tokens: u32 = vp.default_max_tokens,
 };
 
 pub const FinishReason = enum {
@@ -672,6 +680,28 @@ pub fn appendJsonString(allocator: std.mem.Allocator, out: *std.ArrayList(u8), s
     try out.append(allocator, '"');
 }
 
+/// Images of one multimodal request. `RequestState.prompt_ids` holds the prefix-cache key prompt
+/// (pads replaced by content-hash tokens); `real_ids` is what the model actually consumes.
+const VisionRequest = struct {
+    real_ids: []u32,
+    images: []image_input.Image,
+    layout: image_input.Layout,
+
+    fn destroy(self: *VisionRequest, alloc: std.mem.Allocator) void {
+        for (self.images) |*img| img.release(alloc);
+        alloc.free(self.images);
+        alloc.free(self.real_ids);
+        self.layout.deinit(alloc);
+        alloc.destroy(self);
+    }
+
+    fn imageTokens(self: *const VisionRequest) u32 {
+        var n: u32 = 0;
+        for (self.layout.runs) |r| n += r.n_tokens;
+        return n;
+    }
+};
+
 const RequestState = struct {
     allocator: std.mem.Allocator,
     id: u64,
@@ -686,6 +716,7 @@ const RequestState = struct {
     params: sampler_mod.SamplingParams,
     stop_seqs: [4]?[]u8 = @splat(null),
     num_stops: usize = 0,
+    vision: ?*VisionRequest = null,
 
     // Synchronization between HTTP handler thread and GPU engine loop thread
     mu: c.pthread_mutex_t = c.PTHREAD_MUTEX_INITIALIZER,
@@ -694,6 +725,7 @@ const RequestState = struct {
     prompt_tokens: u32 = 0,
     cached_tokens: u32 = 0,
     ttft_ms: f64 = 0.0,
+    vision_ms: f64 = 0.0,
     decode_gpu_ms: f64 = 0.0,
     finish_reason: FinishReason = .none,
     engine_done: bool = false,
@@ -714,6 +746,7 @@ const RequestState = struct {
         const alloc = self.allocator;
         alloc.free(self.model_name);
         alloc.free(self.prompt_ids);
+        if (self.vision) |v| v.destroy(alloc);
         for (self.stop_seqs) |ms| if (ms) |s| alloc.free(s);
         self.out_tokens.deinit(alloc);
         self.all_toks.deinit(alloc);
@@ -1142,9 +1175,28 @@ pub const Server = struct {
         );
         req.all_toks.appendSlice(req.allocator, prompt) catch {};
 
+        // Multimodal: install the slot's 3-D M-RoPE spans before ANY forward on it (prefix restore
+        // patches the MTP boundary token). `prompt` is the image-keyed prompt; `real` feeds the model.
+        const vis = req.vision;
+        defer if (vis) |vr| {
+            for (vr.images) |*img| img.release(req.allocator);
+        };
+        const real: []const u32 = if (vis) |vr| vr.real_ids else prompt;
+        if (vis) |vr| {
+            self.eng.setSlotMrope(slot_id, vr.layout.spans) catch {
+                self.eng.resetSlot(slot_id);
+                _ = c.pthread_mutex_lock(&req.mu);
+                req.err_msg = "too many images in request";
+                req.finish_reason = .err;
+                _ = c.pthread_mutex_unlock(&req.mu);
+                req.releaseSide(true);
+                return;
+            };
+        }
+
         // Check PrefixStateCache first!
         const use_sample = !sampler_mod.Sampler.isGreedy(req.params);
-        var rest = self.prefix_cache.restoreToSlot(self.eng, slot_id, prompt) catch prefix_mod.RestoreResult{};
+        var rest = self.prefix_cache.restoreToSlotEx(self.eng, slot_id, prompt, real) catch prefix_mod.RestoreResult{};
         if (rest.exact_next_token != null and use_sample) {
             // Stochastic sampling needs live logits at the final prompt token; re-prefill only if cache had exact full match
             self.eng.clearSlotStateKeepAcquired(slot_id);
@@ -1158,8 +1210,31 @@ pub const Server = struct {
         if (rest.exact_next_token) |nt| {
             first_tok = nt;
         } else {
-            const suffix = prompt[rest.matched_tokens..];
-            const pf = self.eng.prefillSlot(slot_id, suffix) catch |err| {
+            const suffix = real[rest.matched_tokens..];
+            var plan: ?image_input.PrefillPlan = null;
+            defer if (plan) |*pl| pl.deinit(req.allocator);
+            var pvis: ?engine_mod.PrefillVision = null;
+            if (vis) |vr| {
+                const tv0 = monotonicNs();
+                const enc = self.encodeRequestImages(req.allocator, vr, real.len, rest.matched_tokens, &plan);
+                if (enc) |emb| {
+                    if (emb) |e| pvis = .{ .emb = e, .rows = plan.?.rows };
+                } else |err| {
+                    log_print("[serve] vision encode error on req {d}: {}\n", .{ req.id, err });
+                    self.eng.resetSlot(slot_id);
+                    _ = c.pthread_mutex_lock(&req.mu);
+                    req.err_msg = switch (err) {
+                        error.OutOfMemory, error.VisionAllocFailed => "out of memory",
+                        else => "vision encode failed",
+                    };
+                    req.finish_reason = .err;
+                    _ = c.pthread_mutex_unlock(&req.mu);
+                    req.releaseSide(true);
+                    return;
+                }
+                req.vision_ms = @as(f64, @floatFromInt(monotonicNs() - tv0)) / 1_000_000.0;
+            }
+            const pf = self.eng.prefillSlotEx(slot_id, suffix, pvis) catch |err| {
                 log_print("[serve] prefillSlot error on req {d}: {}\n", .{ req.id, err });
                 self.eng.resetSlot(slot_id);
                 _ = c.pthread_mutex_lock(&req.mu);
@@ -1189,6 +1264,11 @@ pub const Server = struct {
 
         const t1 = monotonicNs();
         const ttft = @as(f64, @floatFromInt(t1 - t0)) / 1_000_000.0;
+        if (vis) |vr| {
+            log_print("[serve] req {d}: {d} image(s), {d} image tokens, prompt {d} (cached {d}), vision encode {d:.1} ms, TTFT {d:.1} ms\n", .{
+                req.id, vr.images.len, vr.imageTokens(), prompt.len, rest.matched_tokens, req.vision_ms, ttft,
+            });
+        }
 
         var done_reason: FinishReason = .none;
         _ = c.pthread_mutex_lock(&req.mu);
@@ -1228,6 +1308,34 @@ pub const Server = struct {
                 self.finishActiveRequest(req, .err, false);
             };
         }
+    }
+
+    /// Encodes every image whose pad run intersects the uncached suffix `[start, prompt_len)` into the
+    /// tower's embedding buffer (back-to-back from row 0). Returns the buffer, or null when the suffix
+    /// holds no image pads. Loads the vision weights on first use (engine thread, ctx idle).
+    fn encodeRequestImages(
+        self: *Server,
+        allocator: std.mem.Allocator,
+        vr: *VisionRequest,
+        prompt_len: usize,
+        start: usize,
+        plan_out: *?image_input.PrefillPlan,
+    ) !?*metal.Q4MetalBuf {
+        const tower = self.cfg.vision orelse return error.VisionUnavailable;
+        plan_out.* = try image_input.planPrefill(allocator, vr.layout.runs, prompt_len, start);
+        const plan = &plan_out.*.?;
+        if (plan.needed_runs.len == 0) return null;
+        try tower.ensureLoaded();
+        try tower.reserveEmbeddings(plan.total_rows);
+        var row: u32 = 0;
+        for (plan.needed_runs) |ri| {
+            const run = vr.layout.runs[ri];
+            const img = &vr.images[run.image_index];
+            const prep = if (img.prepared) |*p| p else return error.VisionImageReleased;
+            _ = try tower.encode(prep, row);
+            row += run.n_tokens;
+        }
+        return tower.emb.?;
     }
 
     fn finishActiveRequest(self: *Server, req: *RequestState, reason: FinishReason, try_save_cache: bool) void {
@@ -1367,7 +1475,7 @@ pub const Server = struct {
             const n = c.recv(fd, &tmp, tmp.len, 0);
             if (n <= 0) return;
             try raw.appendSlice(alloc, tmp[0..@intCast(n)]);
-            if (raw.items.len > 16 * 1024 * 1024) {
+            if (raw.items.len > max_request_bytes) {
                 try sendJsonError(fd, alloc, 413, "request body too large");
                 return;
             }
@@ -1444,6 +1552,52 @@ pub const Server = struct {
         try sendJsonError(fd, alloc, 404, "not found");
     }
 
+    /// HTTP request cap (inline base64 screenshots push chat bodies well past text-only sizes).
+    pub const max_request_bytes: usize = 64 * 1024 * 1024;
+
+    /// Returns multimodal parts when `content` is an array holding at least one image part (images
+    /// are decoded + preprocessed into `images`); null keeps the text-only path byte-identical.
+    fn parseImageContentParts(
+        self: *Server,
+        alloc: std.mem.Allocator,
+        content: ?std.json.Value,
+        images: *std.ArrayList(image_input.Image),
+    ) !?[]const tokenizer.ContentPart {
+        const v = content orelse return null;
+        if (v != .array) return null;
+        var has_image = false;
+        for (v.array.items) |part| {
+            if (part == .object and isImagePartType(contentPartType(part.object))) has_image = true;
+        }
+        if (!has_image) return null;
+        if (self.cfg.vision == null) return error.VisionUnavailable;
+
+        const opts = image_input.Options.forMaxTokens(self.cfg.max_image_tokens);
+        var parts: std.ArrayList(tokenizer.ContentPart) = .empty;
+        for (v.array.items) |part| switch (part) {
+            .string => |txt| try parts.append(alloc, .{ .text = txt }),
+            .object => |o| {
+                const ty = contentPartType(o);
+                if (isImagePartType(ty)) {
+                    if (images.items.len >= image_input.max_images) return error.TooManyImages;
+                    const url = imagePartUrl(o) orelse return error.MissingImageUrl;
+                    var img = try image_input.prepareFromDataUrl(self.allocator, url, opts);
+                    images.append(self.allocator, img) catch |e| {
+                        img.release(self.allocator);
+                        return e;
+                    };
+                    try parts.append(alloc, .{ .image = .{ .index = @intCast(images.items.len - 1), .n_tokens = img.nTokens() } });
+                } else if (ty.len == 0 or std.mem.eql(u8, ty, "text") or std.mem.eql(u8, ty, "input_text")) {
+                    if (o.get("text")) |tv| {
+                        if (tv == .string) try parts.append(alloc, .{ .text = tv.string });
+                    }
+                } else return error.UnsupportedContentPart;
+            },
+            else => return error.UnsupportedContentPart,
+        };
+        return parts.items;
+    }
+
     fn handleGenerationRequest(self: *Server, fd: c.fd_t, alloc: std.mem.Allocator, body: []const u8, is_chat: bool) !void {
         const parsed = std.json.parseFromSlice(std.json.Value, alloc, body, .{}) catch {
             try sendJsonError(fd, alloc, 400, "invalid JSON request body");
@@ -1498,6 +1652,16 @@ pub const Server = struct {
         // Reasoning effort (`encoding_qwen4.py` parity: defaults to `cfg.default_effort` when omitted)
         const effort: tokenizer.ReasoningEffort = parseRequestEffort(obj, self.cfg.default_effort);
 
+        // Images decoded + preprocessed on this HTTP thread (owned by `self.allocator`; handed to
+        // `RequestState.vision` on success, released here on every early return).
+        var images: std.ArrayList(image_input.Image) = .empty;
+        var images_owned = true;
+        defer if (images_owned) {
+            for (images.items) |*img| img.release(self.allocator);
+            images.deinit(self.allocator);
+        };
+        var placements: std.ArrayList(tokenizer.ImagePlacement) = .empty;
+
         // Encode prompt tokens (chat messages + optional OpenAI tools, or raw completion prompt)
         var tool_string_params: std.ArrayList(ToolStringParam) = .empty;
         const prompt_ids: []u32 = if (is_chat) blk: {
@@ -1536,7 +1700,11 @@ pub const Server = struct {
             for (mv.array.items) |item| {
                 if (item != .object) continue;
                 const role = if (item.object.get("role")) |r| (if (r == .string) r.string else "user") else "user";
-                const content_txt = try extractMessageContent(alloc, item.object.get("content"));
+                const parts = self.parseImageContentParts(alloc, item.object.get("content"), &images) catch |err| {
+                    try sendJsonError(fd, alloc, if (err == error.OutOfMemory) 500 else 400, imageErrorMessage(err));
+                    return;
+                };
+                const content_txt = if (parts == null) try extractMessageContent(alloc, item.object.get("content")) else "";
                 const rc_val = item.object.get("reasoning_content") orelse item.object.get("reasoning");
                 const rc: ?[]const u8 = if (rc_val) |rcv| (if (rcv == .string) rcv.string else null) else null;
                 const tc_id_val = item.object.get("tool_call_id") orelse item.object.get("id");
@@ -1570,9 +1738,13 @@ pub const Server = struct {
                     .reasoning_content = rc,
                     .tool_calls = msg_tcs.items,
                     .tool_call_id = msg_tc_id,
+                    .parts = parts,
                 });
             }
-            break :blk try self.tok.encodeChatWithTools(self.allocator, msgs.items, tools_json.items, effort, true);
+            if (images.items.len == 0) {
+                break :blk try self.tok.encodeChatWithTools(self.allocator, msgs.items, tools_json.items, effort, true);
+            }
+            break :blk try self.tok.encodeChatMultimodal(self.allocator, msgs.items, tools_json.items, effort, true, &placements);
         } else blk: {
             const pv = obj.get("prompt") orelse {
                 try sendJsonError(fd, alloc, 400, "missing 'prompt' field");
@@ -1586,6 +1758,28 @@ pub const Server = struct {
             break :blk try self.tok.encode(self.allocator, pstr, true);
         };
 
+        // Multimodal: validate pad runs, build the image-keyed prompt (prefix-cache key) + M-RoPE spans.
+        var vision_req: ?*VisionRequest = null;
+        errdefer if (vision_req) |v| v.destroy(self.allocator);
+        var key_ids: []u32 = prompt_ids;
+        if (images.items.len > 0) {
+            const pls = try alloc.alloc(image_input.Placement, placements.items.len);
+            for (placements.items, pls) |src, *dst| dst.* = .{ .token_start = src.token_start, .image_index = src.image_index };
+            var layout = image_input.buildLayout(self.allocator, prompt_ids, pls, images.items) catch |err| {
+                self.allocator.free(prompt_ids);
+                try sendJsonError(fd, alloc, if (err == error.OutOfMemory) 500 else 400, imageErrorMessage(err));
+                return;
+            };
+            errdefer layout.deinit(self.allocator);
+            const vr = try self.allocator.create(VisionRequest);
+            const owned_images = try images.toOwnedSlice(self.allocator);
+            images_owned = false;
+            key_ids = layout.keyed;
+            layout.keyed = layout.keyed[0..0]; // ownership moves to `RequestState.prompt_ids`
+            vr.* = .{ .real_ids = prompt_ids, .images = owned_images, .layout = layout };
+            vision_req = vr;
+        }
+
         // Heap-allocate dual-owned `RequestState` on `self.allocator`
         const req = try self.allocator.create(RequestState);
         req.* = .{
@@ -1595,12 +1789,14 @@ pub const Server = struct {
             .stream = stream,
             .include_usage = include_usage,
             .model_name = try self.allocator.dupe(u8, model_req),
-            .prompt_ids = prompt_ids,
+            .prompt_ids = key_ids,
+            .vision = vision_req,
             .max_tokens = max_tokens,
             .explicit_max_tokens = explicit_max_tokens,
             .effort = effort,
             .params = params,
         };
+        vision_req = null; // owned by `req` now
 
         // Optional stop sequences
         if (obj.get("stop")) |sv| {
@@ -1823,6 +2019,9 @@ pub const Server = struct {
             const cached_t = req.cached_tokens;
             const ttft_ms = req.ttft_ms;
             const dec_ms = req.decode_gpu_ms;
+            const vis_ms = req.vision_ms;
+            const vis_images: usize = if (req.vision) |v| v.images.len else 0;
+            const vis_tokens: u32 = if (req.vision) |v| v.imageTokens() else 0;
             const toks_copy = try alloc.dupe(u32, req.out_tokens.items);
             _ = c.pthread_mutex_unlock(&req.mu);
 
@@ -1917,9 +2116,15 @@ pub const Server = struct {
                 }
                 var b1: [448]u8 = undefined;
                 const dec_tps = if (c_toks > 1 and dec_ms > 0.001) @as(f64, @floatFromInt(c_toks - 1)) / (dec_ms / 1000.0) else 0.0;
-                try out.appendSlice(alloc, try std.fmt.bufPrint(&b1, ",\"finish_reason\":\"{s}\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d},\"prompt_tokens_details\":{{\"cached_tokens\":{d}}},\"completion_tokens_details\":{{\"reasoning_tokens\":{d}}}}},\"timings\":{{\"ttft_ms\":{d:.2},\"decode_ms\":{d:.2},\"decode_tok_s\":{d:.1}}}}}", .{
+                try out.appendSlice(alloc, try std.fmt.bufPrint(&b1, ",\"finish_reason\":\"{s}\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d},\"prompt_tokens_details\":{{\"cached_tokens\":{d}}},\"completion_tokens_details\":{{\"reasoning_tokens\":{d}}}}},\"timings\":{{\"ttft_ms\":{d:.2},\"decode_ms\":{d:.2},\"decode_tok_s\":{d:.1}", .{
                     eff_fin.asStr(), p_toks, c_toks, p_toks + c_toks, cached_t, reasoning_toks, ttft_ms, dec_ms, dec_tps,
                 }));
+                if (vis_images > 0) {
+                    try out.appendSlice(alloc, try std.fmt.bufPrint(&b1, ",\"images\":{d},\"image_tokens\":{d},\"vision_encode_ms\":{d:.2}", .{
+                        vis_images, vis_tokens, vis_ms,
+                    }));
+                }
+                try out.appendSlice(alloc, "}}");
             } else {
                 try out.appendSlice(alloc, "{\"id\":");
                 try appendJsonString(alloc, &out, req_id_str);
@@ -2116,9 +2321,54 @@ fn parseRequestEffort(obj: std.json.ObjectMap, default_effort: tokenizer.Reasoni
     return effort_opt orelse default_effort;
 }
 
+fn contentPartType(o: std.json.ObjectMap) []const u8 {
+    const tv = o.get("type") orelse return "";
+    return if (tv == .string) tv.string else "";
+}
+
+fn isImagePartType(ty: []const u8) bool {
+    return std.mem.eql(u8, ty, "image_url") or std.mem.eql(u8, ty, "input_image") or std.mem.eql(u8, ty, "image");
+}
+
+/// `{"type":"image_url","image_url":{"url":...}}` (or a bare string), Responses-style
+/// `{"type":"input_image","image_url":"..."}`, and `{"type":"image","image":"..."}`.
+fn imagePartUrl(o: std.json.ObjectMap) ?[]const u8 {
+    inline for (.{ "image_url", "image" }) |key| {
+        if (o.get(key)) |iv| switch (iv) {
+            .string => |u| return u,
+            .object => |io| if (io.get("url")) |uv| {
+                if (uv == .string) return uv.string;
+            },
+            else => {},
+        };
+    }
+    return null;
+}
+
+fn imageErrorMessage(err: anyerror) []const u8 {
+    return switch (err) {
+        error.VisionUnavailable => "image input is not supported: no vision tower is loaded for this model",
+        error.UnsupportedImageUrl => "image_url must be an inline data URL (data:image/png|jpeg|webp;base64,...); remote URLs are not fetched",
+        error.InvalidDataUrl => "malformed image data URL (expected data:image/<type>;base64,<payload>)",
+        error.UnsupportedImageType => "unsupported image type (expected image/png, image/jpeg or image/webp)",
+        error.InvalidBase64 => "invalid base64 image payload",
+        error.ImageDecodeFailed => "image could not be decoded",
+        error.MissingImageUrl => "image content part is missing image_url.url",
+        error.UnsupportedContentPart => "unsupported message content part (expected text or image_url)",
+        error.TooManyImages => "too many images in request (max 64)",
+        error.AspectRatioTooLarge => "image aspect ratio exceeds 200:1",
+        error.ImageTooSmall, error.EmptyImage => "image is too small",
+        error.ImageTooLarge => "image is too large",
+        error.ImagePlacementMismatch => "image placeholder layout mismatch",
+        error.OutOfMemory => "out of memory",
+        else => "invalid image input",
+    };
+}
+
 fn httpStatusForErrMsg(em: []const u8) u16 {
     if (std.mem.eql(u8, em, "no free slots") or std.mem.eql(u8, em, "KV block pool exhausted")) return 503;
     if (std.mem.eql(u8, em, "prefill step failed") or
+        std.mem.eql(u8, em, "vision encode failed") or
         std.mem.eql(u8, em, "decode step failed") or
         std.mem.eql(u8, em, "speculative decode step failed") or
         std.mem.eql(u8, em, "out of memory") or

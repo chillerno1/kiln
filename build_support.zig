@@ -71,6 +71,18 @@ pub fn addSpeechMediaObjc(b: *std.Build, mod: *std.Build.Module) void {
     mod.linkFramework("Accelerate", .{});
 }
 
+/// Zero-dependency ImageIO/CoreGraphics image decoder for Qwen4 multimodal (`image_url`) requests.
+pub fn addQwen4ImageObjc(b: *std.Build, mod: *std.Build.Module) void {
+    mod.addIncludePath(b.path("engines/qwen4/src"));
+    mod.addCSourceFile(.{
+        .file = b.path("engines/qwen4/src/image_bridge.m"),
+        .flags = &.{ "-O3", "-fobjc-arc", "-Wno-deprecated-declarations" },
+    });
+    mod.linkFramework("ImageIO", .{});
+    mod.linkFramework("CoreGraphics", .{});
+    mod.linkFramework("Foundation", .{});
+}
+
 /// Creates a Zig module wired to the unified Objective-C Metal 4.0 bridge (`core/metal/metal_bridge.m`),
 /// `kiln_abi`, `Metal.framework`, and `Foundation.framework`.
 pub fn createMetalModule(

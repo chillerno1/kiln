@@ -39,6 +39,9 @@ pub fn build(b: *std.Build) void {
         .name = "kiln_qwen4",
         .root_shader = b.path("engines/qwen4/shaders/qwen4.metal"),
         .include_dirs = &.{
+            b.path("core/metal"),
+            b.path("shaders"),
+            b.path("shaders/include"),
             b.path("engines/qwen4/src"),
             b.path("engines/qwen4/shaders"),
         },
@@ -130,6 +133,7 @@ pub fn build(b: *std.Build) void {
     exe_mod.addImport("speech_abi", speech_abi);
     support.addYue2SamplerCpp(b, exe_mod);
     support.addSpeechMediaObjc(b, exe_mod);
+    support.addQwen4ImageObjc(b, exe_mod);
 
     const exe = b.addExecutable(.{
         .name = "kiln",
@@ -208,6 +212,7 @@ pub fn build(b: *std.Build) void {
         mod.addImport("clef_abi", clef_abi);
         mod.addImport("speech_abi", speech_abi);
         support.addSpeechMediaObjc(b, mod);
+        support.addQwen4ImageObjc(b, mod);
         mod.addOptions("test_options", core_opts);
         const run_t = b.addRunArtifact(b.addTest(.{ .name = "test-core", .root_module = mod }));
         run_t.step.dependOn(core_metallib.install_step);
@@ -220,6 +225,7 @@ pub fn build(b: *std.Build) void {
     // 4b. Qwen4 test suite (29 unit + Metal 4.0 NAX kernel parity tests)
     {
         const mod = support.createMetalModule(b, target, optimize, false, b.path("engines/qwen4/src/main.zig"), kiln_abi);
+        support.addQwen4ImageObjc(b, mod);
         const run_t = b.addRunArtifact(b.addTest(.{ .name = "test-qwen4", .root_module = mod }));
         run_t.step.dependOn(qwen4_metallib.install_step);
         run_t.stdio = .inherit;
@@ -252,6 +258,7 @@ pub fn build(b: *std.Build) void {
         mod.addImport("clef_abi", clef_abi);
         mod.addImport("speech_abi", speech_abi);
         support.addSpeechMediaObjc(b, mod);
+        support.addQwen4ImageObjc(b, mod);
         mod.addOptions("test_options", jev_opts);
         const run_t = b.addRunArtifact(b.addTest(.{ .name = "test-jev", .root_module = mod }));
         run_t.step.dependOn(jev_metallib.install_step);
@@ -274,6 +281,7 @@ pub fn build(b: *std.Build) void {
         mod.addImport("clef_abi", clef_abi);
         mod.addImport("speech_abi", speech_abi);
         support.addSpeechMediaObjc(b, mod);
+        support.addQwen4ImageObjc(b, mod);
         mod.addOptions("test_options", clef_opts);
         const run_t = b.addRunArtifact(b.addTest(.{ .name = "test-clef", .root_module = mod }));
         run_t.step.dependOn(clef_metallib.install_step);
@@ -296,6 +304,7 @@ pub fn build(b: *std.Build) void {
         mod.addImport("clef_abi", clef_abi);
         mod.addImport("speech_abi", speech_abi);
         support.addSpeechMediaObjc(b, mod);
+        support.addQwen4ImageObjc(b, mod);
         mod.addOptions("test_options", speech_opts);
         const run_t = b.addRunArtifact(b.addTest(.{ .name = "test-speech", .root_module = mod }));
         run_t.step.dependOn(speech_metallib.install_step);

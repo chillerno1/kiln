@@ -324,7 +324,7 @@ pub const HostPleTable = struct {
 
     pub fn deinit(self: *HostPleTable) void {
         for (self.mapped_files.items) |mf| {
-            _ = munmap(@constCast(@ptrCast(mf.ptr)), mf.len);
+            _ = munmap(@ptrCast(@constCast(mf.ptr)), mf.len);
             _ = c.close(mf.fd);
         }
         self.mapped_files.deinit(self.allocator);

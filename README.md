@@ -111,6 +111,8 @@ Host any subset of models behind one HTTP/1.1 + SSE port:
   --speech on --speech-models-dir /path/to/speech-models
 ```
 
+`--qwen4-vision-model auto` (or `--vision-model auto` on `kiln qwen4 serve`) enables image input when the checkpoint ships the `vision_tower.*` weights; pass `off` to disable it or a directory to load the tower from elsewhere. With vision off, or on a text-only checkpoint, requests containing images get HTTP `400`. Images arrive as OpenAI `image_url` content parts carrying inline `data:image/png|jpeg|webp;base64,...` URLs (remote URLs are never fetched, at most 64 images per request), are decoded with ImageIO, resized with the Qwen `smart_resize` rule up to `--qwen4-max-image-tokens` merged tokens per image (default `2048`), and run through a 27-layer Metal 4.0 ViT whose embeddings replace `<|image_pad|>` and are positioned with interleaved 3-D M-RoPE. The tower (`~852 MiB` BF16) loads lazily on the first image, and its UMA budget is reserved up front so the KV pool never overcommits. Prefix-cache keys include each image's BLAKE3 digest, and responses report `images`, `image_tokens` and `vision_encode_ms` in `timings`. Text-only output is unchanged.
+
 #### Dedicated Per-Engine Commands
 
 Each engine also has its own CLI subcommand (`kiln <qwen4|inkling|audio|jev|clef|speech>`):
@@ -125,6 +127,11 @@ Each engine also has its own CLI subcommand (`kiln <qwen4|inkling|audio|jev|clef
 ./zig-out/bin/kiln qwen4 serve \
   --model /path/to/Qwen4-35B-A3B-oQ4e-mtp \
   --host 127.0.0.1 --port 8081 --max-batch 8 --ctx 262144 --kv-mode q8 --spec dflash2 --prefix-cache 16
+
+# Qwen4-35B-A3B with the native vision tower (OpenAI `image_url` data URLs; weights load on first image)
+./zig-out/bin/kiln qwen4 serve \
+  --model /path/to/Qwen4-35B-A3B-oQ4e-mtp \
+  --host 127.0.0.1 --port 8081 --kv-mode q8 --spec dflash2 --vision-model auto --max-image-tokens 2048
 
 # Audio — Stable Audio 3, YuE2-RS-FTW-4.6B, and ACE-Music-V1-Flash
 ./zig-out/bin/kiln audio serve \
@@ -187,7 +194,8 @@ kiln/
 ├── kb/                       # Optimization playbook (SKILL.md), trap firewall (TRAPS.md), 803 cards
 └── tools/
     ├── hooks/pre-push        # Pre-push gate running `check-privacy` and `check-docs`
-    └── qwen4_hillclimb/      # Local-trace QLoRA & selective oQ8 merge toolkit
+    ├── qwen4_hillclimb/      # Local-trace QLoRA & selective oQ8 merge toolkit
+    └── qwen4_vision/         # Offline Python reference & golden generator for the Qwen4 vision path
 ```
 
 ## Further Reading & License

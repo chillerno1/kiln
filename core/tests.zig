@@ -549,7 +549,7 @@ test "Documentation integrity scanner (check-docs) validates links, registry par
 
     // 3. Missing model ID is caught by checkRequiredMentions
     var missing_hits: std.ArrayList(kiln.docs.Finding) = .empty;
-    const incomplete_doc = "qwen4 inkling audio jev clef speech Qwen4-35B-A3B inkling-2-mini stable-audio-3-medium stable-audio-3-sm-music yue2-rs-ftw-4.6b jevos-v4 clef-flash parakeet-tdt-0.6b-v3 whisper-large-v3-turbo";
+    const incomplete_doc = "qwen4 inkling glimmer audio jev clef speech Qwen4-35B-A3B inkling-2-mini Muse-Glimmer-1.5-30B stable-audio-3-medium stable-audio-3-sm-music yue2-rs-ftw-4.6b jevos-v4 clef-flash parakeet-tdt-0.6b-v3 whisper-large-v3-turbo";
     try kiln.docs.checkRequiredMentions(arena, "engines/README.md", incomplete_doc, false, &missing_hits);
     try std.testing.expectEqual(@as(usize, 1), missing_hits.items.len);
     try std.testing.expectEqual(kiln.docs.Rule.missing_model_doc, missing_hits.items[0].rule);

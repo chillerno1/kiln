@@ -8,6 +8,7 @@ const audio_cli = @import("../engines/audio/src/main.zig");
 const jev_cli = @import("../engines/jev/src/main.zig");
 const clef_cli = @import("../engines/clef/src/main.zig");
 const speech_cli = @import("../engines/speech/src/main.zig");
+const glimmer_cli = @import("../engines/glimmer/src/main.zig");
 
 const privacy_cli = @import("privacy_cli.zig");
 const docs_cli = @import("docs_cli.zig");
@@ -25,6 +26,7 @@ const Command = enum {
     jev,
     clef,
     speech,
+    glimmer,
 };
 
 const help_text =
@@ -49,6 +51,10 @@ const help_text =
     \\             [--qwen4-presence-penalty 0.0] [--qwen4-effort off|low|medium|high]
     \\             [--qwen4-vision-model off|auto|DIR] [--qwen4-max-image-tokens 2048]
     \\             [--inkling-model DIR] [--inkling-model-id ID] [--inkling-kv q4|q8|bf16] [--inkling-ctx 1048576] [--inkling-prefix-cache 16]
+    \\             [--glimmer-model DIR] [--glimmer-draft-model DIR] [--glimmer-model-name ID] [--glimmer-spec dflash2|off]
+    \\             [--glimmer-kv bf16|q8] [--glimmer-ctx 131072] [--glimmer-prefill-chunk 1024] [--glimmer-prefix-cache 8]
+    \\             [--glimmer-temperature 1.0] [--glimmer-top-p 0.95] [--glimmer-top-k 64] [--glimmer-effort low|medium|high|xhigh]
+    \\             [--glimmer-vision-model auto|off] [--glimmer-max-image-tokens 4096]
     \\             [--audio-models-dir DIR] [--yue2-dir DIR] [--acemusic-dir DIR] [--loras-dir DIR]
     \\             [--codec-precision fast|fp32] [--yue2-quant auto|bf16|q8_0]
     \\             [--jev-model PATH_OR_DIR] [--jev-ctx 8192] [--jev-state-cache 16] [--jev-state-cache-tokens 8192]
@@ -68,6 +74,8 @@ const help_text =
     \\             Serves Cloudflare Clef (clef-flash / Cloudflare/clef-flash) joint-schema POST /v1/systemone decision model
     \\  speech     <info|transcribe|verify|bench|serve> [options]
     \\             Serves Parakeet-TDT-0.6B-v3 & Whisper-large-v3-turbo ASR + GPU Eigen-Gap Diarization
+    \\  glimmer    <serve|generate|verify|bench|tokenize|info> [options]
+    \\             Serves Muse-Glimmer-1.5-30B (full BF16 52L SWA+NoPE + DFlash-2 + lazy ViT-G/14 vision)
     \\
 ;
 
@@ -101,6 +109,7 @@ fn run(init: std.process.Init) !void {
         .jev => return jev_cli.runWithArgs(init, args[1..]),
         .clef => return clef_cli.runWithArgs(init, args[1..]),
         .speech => return speech_cli.runWithArgs(init, args[1..]),
+        .glimmer => return glimmer_cli.runWithArgs(allocator, args[1..]),
         .kb => return runKb(arena, io, args[2..], out),
         .@"check-privacy" => {
             const ok = try privacy_cli.runCli(arena, io, args[2..], out);
@@ -136,6 +145,7 @@ fn run(init: std.process.Init) !void {
             const families = [_][]const u8{
                 "Qwen4-35B-A3B (qwen4)",
                 "inkling-2-mini (inkling)",
+                "Muse-Glimmer-1.5-30B (glimmer)",
                 "stable-audio-3-medium (audio)",
                 "stable-audio-3-sm-music (audio)",
                 "yue2-rs-ftw-4.6b (audio)",
@@ -182,6 +192,8 @@ fn run(init: std.process.Init) !void {
                 .qwen4_model_dir = envOpt("KILN_QWEN4_MODEL_DIR"),
                 .qwen4_draft_dir = envOpt("KILN_QWEN4_DRAFT_DIR"),
                 .inkling_model_dir = envOpt("KILN_INKLING_MODEL_DIR"),
+                .glimmer_model_dir = envOpt("KILN_GLIMMER_MODEL_DIR"),
+                .glimmer_draft_dir = envOpt("KILN_GLIMMER_DRAFT_DIR"),
                 .audio_models_dir = envOpt("KILN_AUDIO_MODELS_DIR") orelse "",
                 .yue2_dir = envOpt("KILN_YUE2_DIR") orelse "",
                 .acemusic_dir = envOpt("KILN_ACEMUSIC_DIR") orelse "",
@@ -247,6 +259,34 @@ fn run(init: std.process.Init) !void {
                     if (std.ascii.eqlIgnoreCase(val, "bf16")) ucfg.inkling_kv = .bf16 else if (std.ascii.eqlIgnoreCase(val, "q8")) ucfg.inkling_kv = .q8 else if (std.ascii.eqlIgnoreCase(val, "q4")) ucfg.inkling_kv = .q4 else return error.InvalidKvMode;
                 } else if (std.mem.eql(u8, flag, "--inkling-prefix-cache")) {
                     ucfg.inkling_prefix_cache = try std.fmt.parseInt(usize, val, 10);
+                } else if (std.mem.eql(u8, flag, "--glimmer-model")) {
+                    ucfg.glimmer_model_dir = val;
+                } else if (std.mem.eql(u8, flag, "--glimmer-draft-model")) {
+                    ucfg.glimmer_draft_dir = val;
+                } else if (std.mem.eql(u8, flag, "--glimmer-model-name")) {
+                    ucfg.glimmer_model_name = val;
+                } else if (std.mem.eql(u8, flag, "--glimmer-ctx")) {
+                    ucfg.glimmer_ctx = try std.fmt.parseInt(u32, val, 10);
+                } else if (std.mem.eql(u8, flag, "--glimmer-kv")) {
+                    ucfg.glimmer_kv = glimmer_cli.specs.KvCacheMode.fromString(val) orelse return error.InvalidKvMode;
+                } else if (std.mem.eql(u8, flag, "--glimmer-spec")) {
+                    ucfg.glimmer_spec = glimmer_cli.specs.SpecMode.fromString(val) orelse return error.InvalidSpecMode;
+                } else if (std.mem.eql(u8, flag, "--glimmer-prefill-chunk")) {
+                    ucfg.glimmer_prefill_chunk = try std.fmt.parseInt(u32, val, 10);
+                } else if (std.mem.eql(u8, flag, "--glimmer-prefix-cache")) {
+                    ucfg.glimmer_prefix_cache = try std.fmt.parseInt(usize, val, 10);
+                } else if (std.mem.eql(u8, flag, "--glimmer-temperature")) {
+                    ucfg.glimmer_temperature = try std.fmt.parseFloat(f32, val);
+                } else if (std.mem.eql(u8, flag, "--glimmer-top-p")) {
+                    ucfg.glimmer_top_p = try std.fmt.parseFloat(f32, val);
+                } else if (std.mem.eql(u8, flag, "--glimmer-top-k")) {
+                    ucfg.glimmer_top_k = try std.fmt.parseInt(u32, val, 10);
+                } else if (std.mem.eql(u8, flag, "--glimmer-effort")) {
+                    ucfg.glimmer_effort = glimmer_cli.tokenizer.ReasoningEffort.fromString(val) orelse return error.InvalidReasoningEffort;
+                } else if (std.mem.eql(u8, flag, "--glimmer-vision-model")) {
+                    ucfg.glimmer_enable_vision = !(std.ascii.eqlIgnoreCase(val, "off") or std.ascii.eqlIgnoreCase(val, "none"));
+                } else if (std.mem.eql(u8, flag, "--glimmer-max-image-tokens")) {
+                    ucfg.glimmer_max_image_tokens = try std.fmt.parseInt(u32, val, 10);
                 } else if (std.mem.eql(u8, flag, "--audio-models-dir")) {
                     ucfg.audio_models_dir = val;
                 } else if (std.mem.eql(u8, flag, "--yue2-dir")) {

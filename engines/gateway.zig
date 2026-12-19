@@ -2,6 +2,7 @@
 //! Hosts all configured model families behind a single HTTP/1.1 + SSE port:
 //!   - `Qwen4-35B-A3B` (`engines/qwen4/`: continuous batching, Host-PLE, MTP/DFlash2, PrefixStateCache, SSE reasoning + tools)
 //!   - `inkling-2-mini` (`engines/inkling/`: 1M context, Q4/Q8/BF16 KV, DSpark, SSE reasoning + tools, `/tokenize`)
+//!   - `Muse-Glimmer-1.5-30B` (`engines/glimmer/`: full-precision BF16 52L SWA+NoPE, lossless DFlash-2, lazy ViT-G/14 vision, SSE reasoning + tools)
 //!   - `stable-audio-3-medium`, `stable-audio-3-sm-music`, `yue2-rs-ftw-4.6b`, `ace-music-v1-flash` (`engines/audio/`: LoRA/DoRA, async/sync WAV jobs)
 //!   - `jevos-v4` (`engines/jev/`: single-pass zero-generation `POST /v1/systemone` typed decisions + `PromptTree` + state snapshots)
 //!   - `clef-flash` (`engines/clef/`: single-pass 32L Qwen3_5 GDN+FullAttn + `JointSchemaHead` `POST /v1/systemone` joint decisions)
@@ -25,6 +26,7 @@ const jev_server = @import("jev/src/server.zig");
 const clef_engine = @import("clef/src/engine.zig");
 const clef_server = @import("clef/src/server.zig");
 const speech_mod = @import("speech/src/main.zig");
+const glimmer = @import("glimmer/src/main.zig");
 const core_metal = @import("../core/metal/metal.zig");
 
 pub const UnifiedServeConfig = struct {
@@ -59,6 +61,22 @@ pub const UnifiedServeConfig = struct {
     inkling_kv: ink_specs.KvCacheMode = .q4,
     inkling_draft_depth: ?u32 = null,
     inkling_prefix_cache: usize = 16,
+
+    // Muse Glimmer 1.5 30B (full-precision BF16) options
+    glimmer_model_dir: ?[]const u8 = null,
+    glimmer_draft_dir: ?[]const u8 = null,
+    glimmer_model_name: []const u8 = glimmer.specs.Arch.default_model_id,
+    glimmer_ctx: u32 = 131_072,
+    glimmer_kv: glimmer.specs.KvCacheMode = .bf16,
+    glimmer_spec: glimmer.specs.SpecMode = .dflash2,
+    glimmer_prefill_chunk: u32 = 1024,
+    glimmer_prefix_cache: usize = 8,
+    glimmer_temperature: f32 = 1.0,
+    glimmer_top_p: f32 = 0.95,
+    glimmer_top_k: u32 = 64,
+    glimmer_effort: glimmer.tokenizer.ReasoningEffort = .xhigh,
+    glimmer_enable_vision: bool = true,
+    glimmer_max_image_tokens: u32 = glimmer.specs.VisionArch.default_max_image_tokens,
 
     // Audio (SA3 Medium, SA3 Small-Music, YuE2-RS-FTW-4.6B, ACE-Music-V1-Flash) options
     audio_models_dir: []const u8 = "",
@@ -123,9 +141,16 @@ const SpeechBundle = struct {
     srv: speech_mod.server.SpeechServer,
 };
 
+const GlimmerBundle = struct {
+    tok: glimmer.tokenizer.Tokenizer,
+    eng: glimmer.engine.Engine,
+    srv: glimmer.server.Server,
+};
+
 pub fn hasAnyConfiguredModels(cfg: UnifiedServeConfig) bool {
     return cfg.qwen4_model_dir != null or
         cfg.inkling_model_dir != null or
+        cfg.glimmer_model_dir != null or
         cfg.audio_models_dir.len > 0 or
         cfg.yue2_dir.len > 0 or
         cfg.acemusic_dir.len > 0 or
@@ -403,13 +428,57 @@ pub fn serveUnified(
         speech_opt = sb;
     }
 
+    var glimmer_opt: ?*GlimmerBundle = null;
+    defer if (glimmer_opt) |gb| {
+        gb.srv.deinit();
+        gb.eng.deinit();
+        gb.tok.deinit();
+        allocator.destroy(gb);
+    };
+
+    if (cfg.glimmer_model_dir) |g_dir| {
+        const gb = try allocator.create(GlimmerBundle);
+        errdefer allocator.destroy(gb);
+
+        var lib_buf: [4096]u8 = undefined;
+        const lib_path = try glimmer.resolveMetallibPath(&lib_buf);
+        gb.tok = try glimmer.tokenizer.Tokenizer.loadFromModelDir(allocator, g_dir);
+        errdefer gb.tok.deinit();
+
+        gb.eng = try glimmer.engine.Engine.init(allocator, lib_path, g_dir, .{
+            .max_ctx = cfg.glimmer_ctx,
+            .prefill_chunk = cfg.glimmer_prefill_chunk,
+            .kv_mode = cfg.glimmer_kv,
+            .spec_mode = cfg.glimmer_spec,
+            .draft_model_dir = cfg.glimmer_draft_dir,
+            .enable_vision = cfg.glimmer_enable_vision,
+            .prefix_cache_entries = cfg.glimmer_prefix_cache,
+        });
+        errdefer gb.eng.deinit();
+
+        gb.srv = glimmer.server.Server.init(allocator, .{
+            .host = cfg.host,
+            .port = cfg.port,
+            .model_name = cfg.glimmer_model_name,
+            .spec_mode = cfg.glimmer_spec,
+            .default_temperature = cfg.glimmer_temperature,
+            .default_top_p = cfg.glimmer_top_p,
+            .default_top_k = cfg.glimmer_top_k,
+            .default_effort = cfg.glimmer_effort,
+            .max_image_tokens = cfg.glimmer_max_image_tokens,
+        }, &gb.eng, &gb.tok);
+        errdefer gb.srv.deinit();
+
+        glimmer_opt = gb;
+    }
+
     const address = try std.Io.net.IpAddress.parse(cfg.host, cfg.port);
     var listener = try address.listen(io, .{ .reuse_address = true });
     defer listener.deinit(io);
 
     std.debug.print(
-        "kiln unified gateway listening on {f} (qwen4={any}, inkling={any}, audio={any}, jev={any}, clef={any}, speech={any})\n",
-        .{ listener.socket.address, q4_opt != null, ink_opt != null, audio_opt != null, jev_opt != null, clef_opt != null, speech_opt != null },
+        "kiln unified gateway listening on {f} (qwen4={any}, inkling={any}, glimmer={any}, audio={any}, jev={any}, clef={any}, speech={any})\n",
+        .{ listener.socket.address, q4_opt != null, ink_opt != null, glimmer_opt != null, audio_opt != null, jev_opt != null, clef_opt != null, speech_opt != null },
     );
 
     const RouterCtx = struct {
@@ -417,6 +486,7 @@ pub fn serveUnified(
         io: std.Io,
         q4: ?*Qwen4Bundle,
         ink: ?*InklingBundle,
+        glim: ?*GlimmerBundle,
         audio: ?*AudioBundle,
         jev: ?*JevBundle,
         clef: ?*ClefBundle,
@@ -427,6 +497,7 @@ pub fn serveUnified(
         .io = io,
         .q4 = q4_opt,
         .ink = ink_opt,
+        .glim = glimmer_opt,
         .audio = audio_opt,
         .jev = jev_opt,
         .clef = clef_opt,
@@ -522,6 +593,7 @@ fn handleGatewayStream(rctx: anytype, stream: std.Io.net.Stream) void {
             .engine = "kiln",
             .qwen4_loaded = rctx.q4 != null,
             .inkling_loaded = rctx.ink != null,
+            .glimmer_loaded = rctx.glim != null,
             .audio_loaded = rctx.audio != null,
             .jev_loaded = rctx.jev != null,
             .clef_loaded = rctx.clef != null,
@@ -591,15 +663,37 @@ fn handleGatewayStream(rctx: anytype, stream: std.Io.net.Stream) void {
     }
 
     // 3. OpenAI LLM & Tokenizer endpoints (`/v1/chat/completions`, `/v1/completions`, `/tokenize`, `/v1/token/encode`)
+    const kb_mod = @import("../core/harness/kb.zig");
     const model_hint = extractModelField(alloc, body);
+    const wants_glimmer = if (model_hint) |m|
+        (kb_mod.containsIgnoreCase(m, "glimmer") or kb_mod.containsIgnoreCase(m, "muse"))
+    else
+        (rctx.q4 == null and rctx.ink == null and rctx.glim != null);
     const wants_inkling = if (model_hint) |m|
-        @import("../core/harness/kb.zig").containsIgnoreCase(m, "inkling")
+        kb_mod.containsIgnoreCase(m, "inkling")
     else
         (rctx.q4 == null and rctx.ink != null);
 
     if (std.mem.eql(u8, path, "/tokenize") or std.mem.eql(u8, path, "/v1/token/encode")) {
+        if (wants_glimmer) {
+            if (rctx.glim) |gb| {
+                gb.srv.dispatchPreRead(fd, method, full_target, body) catch {};
+                return;
+            }
+        }
         if (rctx.ink) |ink| {
             ink.srv.dispatchPreRead(fd, method, full_target, body) catch {};
+            return;
+        }
+        if (rctx.glim) |gb| {
+            gb.srv.dispatchPreRead(fd, method, full_target, body) catch {};
+            return;
+        }
+    }
+
+    if (wants_glimmer) {
+        if (rctx.glim) |gb| {
+            gb.srv.dispatchPreRead(fd, method, full_target, body) catch {};
             return;
         }
     }
@@ -617,6 +711,10 @@ fn handleGatewayStream(rctx: anytype, stream: std.Io.net.Stream) void {
     }
     if (rctx.ink) |ink| {
         ink.srv.dispatchPreRead(fd, method, full_target, body) catch {};
+        return;
+    }
+    if (rctx.glim) |gb| {
+        gb.srv.dispatchPreRead(fd, method, full_target, body) catch {};
         return;
     }
 
@@ -640,6 +738,10 @@ fn writeUnifiedModels(rctx: anytype, w: *std.Io.Writer) !void {
     }
     if (rctx.ink) |ink| {
         items[n] = .{ .id = ink.srv.config.model_id, .name = ink.srv.config.model_id, .modality = "text" };
+        n += 1;
+    }
+    if (rctx.glim) |gb| {
+        items[n] = .{ .id = gb.srv.config.model_name, .name = gb.srv.config.model_name, .modality = "text" };
         n += 1;
     }
     if (rctx.jev) |jb| {

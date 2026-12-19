@@ -35,6 +35,7 @@ OpenAI-compatible `/v1/chat/completions` and `/v1/completions` with SSE streamin
 |---|---|---|
 | `qwen4`<br>`Qwen4-35B-A3B` | Hybrid Gated DeltaNet + paged Sparse Attention, host-mapped PLE (`0 GiB` GPU VRAM), `W4A8`/`W8A8` INT8 NAX prefill, MTP & DFlash2 speculation, prefix cache, continuous batching; defaults to `low` effort and `T=1.0` | `175.2 tok/s` plain (`C=1`) · `249.3 tok/s` MTP · `394.6 tok/s` DFlash2 · `884.9 tok/s` @ `C=64` · `8,430` / `8,974 tok/s` 2K prefill (`Q8`/`BF16` KV) · `2.26 ms` cached TTFT · `20.41 GiB` @ `131K` `Q4` KV |
 | `inkling`<br>`inkling-2-mini`<br>`inkling-2-mini-base` | 48-visit looped hybrid sliding-window + full causal attention, 128-expert NVFP4/NAX MoE (direct loading of `oQ4e` & upstream HF `modelopt` `NVFP4`+`MXFP8` checkpoints), adaptive DSpark block drafting, `/v1/completions` & `/tokenize` | `311 ms` warm `mmap` startup · `94.0–98.9 tok/s` plain · `149.0 tok/s` DSpark code (`124.3 tok/s` prose) · `5,380 tok/s` 4K prefill · `24.32 GiB` total RAM @ `1M` context (`Q4` KV) |
+| `glimmer`<br>`Muse-Glimmer-1.5-30B` | Full-precision zero-copy `mmap` BF16 52-layer 3:1 hybrid sliding-window (`2048` RoPE) + global NoPE attention (`32Q/2KV`, QK-norm `×3.87`, sigmoid output gate, `20.0` tanh softcap), full BF16 KV cache, lossless BF16 DFlash-2 16-token parallel drafting (`Muse-Glimmer-1.5-30B-assistant`), lazy 50-layer ViT-G/14 vision tower (`image_url` data URLs), `o200k_base` tokenizer, `<atem:function_calls>` tools & `to=self` reasoning | `17.7–18.0 tok/s` plain BF16 · `76.8 tok/s` DFlash-2 code (`154.5 tok/s` math · `190.7 tok/s` ceiling) · `994.8 tok/s` 512-tok prefill · `80.1 ms` `448×448` ViT-G/14 vision · `55.5 GiB` zero-copy BF16 (`+5.5 GiB` DFlash-2) |
 
 ### Audio & Music Generation
 
@@ -75,7 +76,7 @@ Zero-`ffmpeg` video/audio demux via `AVAssetReader` + `AudioToolbox`, fused SRAM
 ### Build, Test & Hardware Probe
 
 ```sh
-# Build `kiln` and all 7 Metal 4.0 shader libraries
+# Build `kiln` and all 8 Metal 4.0 shader libraries
 zig build -Doptimize=ReleaseFast
 
 # Run core + all engine unit, live Metal 4.0 GPU, and parity test suites
@@ -101,6 +102,7 @@ Host any subset of models behind one HTTP/1.1 + SSE port:
   --host 127.0.0.1 --port 8090 \
   --qwen4-model /path/to/Qwen4-35B-A3B-oQ4e-mtp --qwen4-spec dflash2 --qwen4-kv q8 \
   --inkling-model /path/to/Inkling-2-Mini-oQ4e-mtp --inkling-kv q4 --inkling-ctx 1048576 \
+  --glimmer-model /path/to/Muse-Glimmer-1.5-30B --glimmer-spec dflash2 --glimmer-kv bf16 --glimmer-ctx 131072 \
   --audio-models-dir /path/to/sa3-mlx-models \
   --yue2-dir /path/to/YuE2-RS-FTW-4.6B \
   --acemusic-dir /path/to/ACE-Music-V1-Flash \
@@ -115,13 +117,18 @@ Host any subset of models behind one HTTP/1.1 + SSE port:
 
 #### Dedicated Per-Engine Commands
 
-Each engine also has its own CLI subcommand (`kiln <qwen4|inkling|audio|jev|clef|speech>`):
+Each engine also has its own CLI subcommand (`kiln <qwen4|inkling|glimmer|audio|jev|clef|speech>`):
 
 ```sh
 # Inkling 2 Mini — 1M context Q4 KV OpenAI server
 ./zig-out/bin/kiln inkling serve \
   --model /path/to/Inkling-2-Mini-oQ4e-mtp \
   --host 127.0.0.1 --port 8080 --ctx 1048576 --kv q4
+
+# Muse-Glimmer-1.5-30B — full-precision BF16 + lossless DFlash-2 + lazy ViT-G/14 vision
+./zig-out/bin/kiln glimmer serve \
+  --model /path/to/Muse-Glimmer-1.5-30B \
+  --host 127.0.0.1 --port 8084 --ctx 131072 --kv bf16 --spec dflash2 --vision-model auto
 
 # Qwen4-35B-A3B — Q8 KV + DFlash2 + continuous batching + prefix cache
 ./zig-out/bin/kiln qwen4 serve \
@@ -173,7 +180,7 @@ git config core.hooksPath tools/hooks
 ```text
 kiln/
 ├── assets/                   # Architecture & benchmark SVG diagrams
-├── build.zig                 # Unified build for `kiln`, 7 `.metallib` targets, tests, check-privacy & check-docs
+├── build.zig                 # Unified build for `kiln`, 8 `.metallib` targets, tests, check-privacy & check-docs
 ├── main.zig & kiln.zig       # CLI & workspace module entrypoints
 ├── core/
 │   ├── metal/                # Metal 4.0 Obj-C/C runtime, BufferSlice, PSO gate, NAX GEMM
@@ -187,6 +194,7 @@ kiln/
 │   ├── gateway.zig           # Single-port multi-modal HTTP/1.1 + SSE router
 │   ├── qwen4/                # Qwen4-35B-A3B
 │   ├── inkling/              # Inkling 2 Mini
+│   ├── glimmer/              # Muse-Glimmer-1.5-30B (full-precision BF16 + DFlash-2 + ViT-G/14)
 │   ├── audio/                # Stable Audio 3 Medium/Small, YuE2-RS-FTW-4.6B, ACE-Music-V1-Flash
 │   ├── jev/                  # Jevos (jevos-v4) /v1/systemone decision engine
 │   ├── clef/                 # Cloudflare Clef (clef-flash) /v1/systemone decision engine

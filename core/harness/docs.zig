@@ -51,11 +51,13 @@ pub const required_engines = [_][]const u8{
     "jev",
     "clef",
     "speech",
+    "glimmer",
 };
 
 pub const required_models = [_][]const u8{
     "Qwen4-35B-A3B",
     "inkling-2-mini",
+    "Muse-Glimmer-1.5-30B",
     "stable-audio-3-medium",
     "stable-audio-3-sm-music",
     "yue2-rs-ftw-4.6b",
@@ -79,12 +81,14 @@ pub const required_cli_commands = [_][]const u8{
     "jev",
     "clef",
     "speech",
+    "glimmer",
 };
 
 pub const required_readme_flags = [_][]const u8{
     "--qwen4-model",
     "--qwen4-vision-model",
     "--inkling-model",
+    "--glimmer-model",
     "--audio-models-dir",
     "--models-dir",
     "--yue2-dir",
@@ -133,6 +137,20 @@ const flags_serve = [_][]const u8{
     "--inkling-ctx",
     "--inkling-kv",
     "--inkling-prefix-cache",
+    "--glimmer-model",
+    "--glimmer-draft-model",
+    "--glimmer-model-name",
+    "--glimmer-ctx",
+    "--glimmer-kv",
+    "--glimmer-spec",
+    "--glimmer-prefill-chunk",
+    "--glimmer-prefix-cache",
+    "--glimmer-temperature",
+    "--glimmer-top-p",
+    "--glimmer-top-k",
+    "--glimmer-effort",
+    "--glimmer-vision-model",
+    "--glimmer-max-image-tokens",
     "--audio-models-dir",
     "--yue2-dir",
     "--acemusic-dir",
@@ -414,6 +432,40 @@ const flags_speech_serve = [_][]const u8{
     "-h",
 };
 
+const flags_glimmer_shared = [_][]const u8{
+    "--model",
+    "--draft-model",
+    "--model-name",
+    "--host",
+    "--port",
+    "--ctx",
+    "--kv",
+    "--spec",
+    "--prefill-chunk",
+    "--prefix-cache",
+    "--vision-model",
+    "--max-image-tokens",
+    "--temperature",
+    "--top-p",
+    "--top-k",
+    "--effort",
+    "--prompt",
+    "--system",
+    "--image",
+    "--max-tokens",
+    "--raw",
+    "--chat",
+    "--verify-spec",
+    "--tokens",
+    "--golden",
+    "--dump-logits",
+    "--runs",
+    "--prompt-len",
+    "--seed",
+    "--help",
+    "-h",
+};
+
 const boolean_flags = [_][]const u8{
     "--help",
     "-h",
@@ -427,6 +479,8 @@ const boolean_flags = [_][]const u8{
     "--think",
     "--no-think",
     "--no-diarize",
+    "--chat",
+    "--verify-spec",
 };
 
 fn containsSlice(list: []const []const u8, needle: []const u8) bool {
@@ -735,6 +789,18 @@ fn lookupAllowedFlags(cmd: []const u8, subcmd: ?[]const u8) ?[]const []const u8 
         if (std.mem.eql(u8, sub, "bench")) return &flags_speech_bench;
         if (std.mem.eql(u8, sub, "transcribe")) return &flags_speech_transcribe;
         if (std.mem.eql(u8, sub, "serve")) return &flags_speech_serve;
+        return null;
+    }
+    if (std.mem.eql(u8, cmd, "glimmer")) {
+        if (std.mem.eql(u8, sub, "serve") or
+            std.mem.eql(u8, sub, "generate") or
+            std.mem.eql(u8, sub, "verify") or
+            std.mem.eql(u8, sub, "bench") or
+            std.mem.eql(u8, sub, "tokenize") or
+            std.mem.eql(u8, sub, "info"))
+        {
+            return &flags_glimmer_shared;
+        }
         return null;
     }
     return null;

@@ -107,6 +107,7 @@ pub fn createMetalModule(
     mod.addIncludePath(b.path("engines/jev/src"));
     mod.addIncludePath(b.path("engines/clef/src"));
     mod.addIncludePath(b.path("engines/speech/src"));
+    mod.addIncludePath(b.path("engines/glimmer/src"));
     mod.addCSourceFile(.{
         .file = b.path("core/metal/metal_bridge.m"),
         .flags = &.{ "-O3", "-fobjc-arc", "-Wno-deprecated-declarations" },

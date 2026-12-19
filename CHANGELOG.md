@@ -5,6 +5,11 @@ All notable changes to `kiln` are documented in this file.
 ## [Unreleased]
 
 ### Added
+- **Native Muse-Glimmer-1.5-30B Full-Precision BF16 Engine, Lossless DFlash-2 & Lazy ViT-G/14 Vision (`engines/glimmer/` & `engines/gateway.zig`):**
+  - Zero-copy `mmap` BF16 52-layer dense hybrid transformer (`3:1` sliding-window `2048` RoPE + global NoPE attention, `32Q/2KV` GQA, QK-RMSNorm `×3.87`, sigmoid output gate, `20.0` tanh logit softcap, `0.196` output scale) with full BF16 KV cache default (`131,072` context) and prefix caching.
+  - Lossless full-precision BF16 DFlash-2 16-token parallel block drafting (`Muse-Glimmer-1.5-30B-assistant`, 5L drafter conditioned on target layers `[1, 13, 25, 37, 49]`), verified `200/200` bit-exact (`--verify-spec`), lifting M5 Ultra decode from `17.7–18.0 tok/s` plain BF16 to `76.8 tok/s` (code), `154.5 tok/s` (math), and `190.7 tok/s` (ceiling), alongside `994.8 tok/s` warm 512-token NAX prefill.
+  - Lazy 50-layer BF16 ViT-G/14 vision tower (`glimmer_vision.metal`, `3.58 GiB` zero-copy BF16) decoding inline OpenAI `image_url` data URLs via ImageIO (`27.1 ms` for `224×224`, `80.1 ms` for `448×448`).
+  - Native `o200k_base` BPE tokenizer + Jinja-exact `low`/`medium`/`high`/`xhigh` chat template (`15/15` bit-exact vs HuggingFace), `to=self` reasoning streaming, `<atem:function_calls>` OpenAI tool calling, dedicated `kiln glimmer` CLI/server (`--port 8084`), and unified `kiln serve --glimmer-model` gateway integration.
 - **Native Qwen4 Vision Tower & 3-D M-RoPE Multimodal Serving (`engines/qwen4/` & `engines/gateway.zig`):**
   - Optional `--vision-model off|auto|<dir>` (`--qwen4-vision-model` on `kiln serve`) and `--max-image-tokens` (default `2048`). Text-only checkpoints load cleanly and answer image requests with HTTP `400`. The `~852 MiB` BF16 tower loads lazily on the first image, and its UMA budget is subtracted from the KV auto-cap; the KV pool is unchanged when vision is off.
   - OpenAI `image_url` content parts (inline `data:` URLs, PNG/JPEG/WebP, up to 64 images per request) decoded with zero-dependency ImageIO. Preprocessing uses exact `smart_resize`, Pillow-equivalent bicubic resampling, `[t, ph, pw, c]` merge-block patch order and a normalization LUT, with 0 pixel mismatches against the Hugging Face reference on PNG.

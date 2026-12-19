@@ -6,7 +6,7 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     const strip = b.option(bool, "strip", "Strip debug symbols and local paths") orelse (optimize != .debug);
 
-    // 1. Precompile all 7 Metal 4.0 shader libraries (core + audio + inkling + qwen4 + jev + clef + speech)
+    // 1. Precompile all 8 Metal 4.0 shader libraries (core + audio + inkling + qwen4 + jev + clef + speech + glimmer)
     const core_metallib = support.addMetal4Library(b, .{
         .name = "kiln",
         .root_shader = b.path("shaders/kiln.metal"),
@@ -83,6 +83,18 @@ pub fn build(b: *std.Build) void {
         },
     });
 
+    const glimmer_metallib = support.addMetal4Library(b, .{
+        .name = "kiln_glimmer",
+        .root_shader = b.path("engines/glimmer/shaders/glimmer.metal"),
+        .include_dirs = &.{
+            b.path("core/metal"),
+            b.path("shaders"),
+            b.path("shaders/include"),
+            b.path("engines/glimmer/src"),
+            b.path("engines/glimmer/shaders"),
+        },
+    });
+
     // 2. C ABI translations
     const kiln_abi = b.addTranslateC(.{
         .root_source_file = b.path("core/metal/kiln_abi.h"),
@@ -118,6 +130,14 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     }).createModule();
 
+    const glimmer_abi_tc = b.addTranslateC(.{
+        .root_source_file = b.path("engines/glimmer/src/glimmer_abi.h"),
+        .target = target,
+        .optimize = optimize,
+    });
+    glimmer_abi_tc.addIncludePath(b.path("core/metal"));
+    const glimmer_abi = glimmer_abi_tc.createModule();
+
     // 3. Single unified `kiln` executable hosting all engine families
     const exe_mod = support.createMetalModule(
         b,
@@ -131,6 +151,7 @@ pub fn build(b: *std.Build) void {
     exe_mod.addImport("jev_abi", jev_abi);
     exe_mod.addImport("clef_abi", clef_abi);
     exe_mod.addImport("speech_abi", speech_abi);
+    exe_mod.addImport("glimmer_abi", glimmer_abi);
     support.addYue2SamplerCpp(b, exe_mod);
     support.addSpeechMediaObjc(b, exe_mod);
     support.addQwen4ImageObjc(b, exe_mod);
@@ -146,6 +167,7 @@ pub fn build(b: *std.Build) void {
     exe.step.dependOn(jev_metallib.install_step);
     exe.step.dependOn(clef_metallib.install_step);
     exe.step.dependOn(speech_metallib.install_step);
+    exe.step.dependOn(glimmer_metallib.install_step);
     b.installArtifact(exe);
 
     const run_step = b.step("run", "Run kiln CLI");
@@ -196,7 +218,7 @@ pub fn build(b: *std.Build) void {
         docs_step.dependOn(&docs_run.step);
     }
 
-    // 4. Comprehensive Test Suites (`zig build test` runs core + qwen4 + inkling + jev + clef + speech + audio)
+    // 4. Comprehensive Test Suites (`zig build test` runs core + qwen4 + inkling + glimmer + jev + clef + speech + audio)
     const all_tests = b.step("test", "Run core and all engine unit + live Metal 4.0 GPU tests");
 
     // 4a. Core test suite
@@ -207,10 +229,12 @@ pub fn build(b: *std.Build) void {
         core_opts.addOption(bool, "run_jev", false);
         core_opts.addOption(bool, "run_clef", false);
         core_opts.addOption(bool, "run_speech", false);
+        core_opts.addOption(bool, "run_glimmer", false);
         const mod = support.createMetalModule(b, target, optimize, false, b.path("kiln.zig"), kiln_abi);
         mod.addImport("jev_abi", jev_abi);
         mod.addImport("clef_abi", clef_abi);
         mod.addImport("speech_abi", speech_abi);
+        mod.addImport("glimmer_abi", glimmer_abi);
         support.addSpeechMediaObjc(b, mod);
         support.addQwen4ImageObjc(b, mod);
         mod.addOptions("test_options", core_opts);
@@ -245,6 +269,31 @@ pub fn build(b: *std.Build) void {
         all_tests.dependOn(s);
     }
 
+    // 4c2. Muse Glimmer 1.5 test suite (unit + live Metal 4.0 NAX kernel parity tests)
+    {
+        const glimmer_opts = b.addOptions();
+        glimmer_opts.addOptionPath("metallib", glimmer_metallib.metallib);
+        glimmer_opts.addOption(bool, "run_core", false);
+        glimmer_opts.addOption(bool, "run_jev", false);
+        glimmer_opts.addOption(bool, "run_clef", false);
+        glimmer_opts.addOption(bool, "run_speech", false);
+        glimmer_opts.addOption(bool, "run_glimmer", true);
+        const mod = support.createMetalModule(b, target, optimize, false, b.path("kiln.zig"), kiln_abi);
+        mod.addImport("jev_abi", jev_abi);
+        mod.addImport("clef_abi", clef_abi);
+        mod.addImport("speech_abi", speech_abi);
+        mod.addImport("glimmer_abi", glimmer_abi);
+        support.addSpeechMediaObjc(b, mod);
+        support.addQwen4ImageObjc(b, mod);
+        mod.addOptions("test_options", glimmer_opts);
+        const run_t = b.addRunArtifact(b.addTest(.{ .name = "test-glimmer", .root_module = mod }));
+        run_t.step.dependOn(glimmer_metallib.install_step);
+        run_t.stdio = .inherit;
+        const s = b.step("test-glimmer", "Run Muse-Glimmer-1.5-30B unit and Metal 4.0 GPU parity tests");
+        s.dependOn(&run_t.step);
+        all_tests.dependOn(s);
+    }
+
     // 4d. Jevos decision engine test suite
     {
         const jev_opts = b.addOptions();
@@ -253,10 +302,12 @@ pub fn build(b: *std.Build) void {
         jev_opts.addOption(bool, "run_jev", true);
         jev_opts.addOption(bool, "run_clef", false);
         jev_opts.addOption(bool, "run_speech", false);
+        jev_opts.addOption(bool, "run_glimmer", false);
         const mod = support.createMetalModule(b, target, optimize, false, b.path("kiln.zig"), kiln_abi);
         mod.addImport("jev_abi", jev_abi);
         mod.addImport("clef_abi", clef_abi);
         mod.addImport("speech_abi", speech_abi);
+        mod.addImport("glimmer_abi", glimmer_abi);
         support.addSpeechMediaObjc(b, mod);
         support.addQwen4ImageObjc(b, mod);
         mod.addOptions("test_options", jev_opts);
@@ -276,10 +327,12 @@ pub fn build(b: *std.Build) void {
         clef_opts.addOption(bool, "run_jev", false);
         clef_opts.addOption(bool, "run_clef", true);
         clef_opts.addOption(bool, "run_speech", false);
+        clef_opts.addOption(bool, "run_glimmer", false);
         const mod = support.createMetalModule(b, target, optimize, false, b.path("kiln.zig"), kiln_abi);
         mod.addImport("jev_abi", jev_abi);
         mod.addImport("clef_abi", clef_abi);
         mod.addImport("speech_abi", speech_abi);
+        mod.addImport("glimmer_abi", glimmer_abi);
         support.addSpeechMediaObjc(b, mod);
         support.addQwen4ImageObjc(b, mod);
         mod.addOptions("test_options", clef_opts);
@@ -299,10 +352,12 @@ pub fn build(b: *std.Build) void {
         speech_opts.addOption(bool, "run_jev", false);
         speech_opts.addOption(bool, "run_clef", false);
         speech_opts.addOption(bool, "run_speech", true);
+        speech_opts.addOption(bool, "run_glimmer", false);
         const mod = support.createMetalModule(b, target, optimize, false, b.path("kiln.zig"), kiln_abi);
         mod.addImport("jev_abi", jev_abi);
         mod.addImport("clef_abi", clef_abi);
         mod.addImport("speech_abi", speech_abi);
+        mod.addImport("glimmer_abi", glimmer_abi);
         support.addSpeechMediaObjc(b, mod);
         support.addQwen4ImageObjc(b, mod);
         mod.addOptions("test_options", speech_opts);

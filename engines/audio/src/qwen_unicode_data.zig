@@ -1,7 +1,6 @@
-//! Unicode 15.1.0 tables matching the frozen Ruach tokenizer.
-//! Data matches build/src/unicode-table.h at Ruach commit
-//! 1ff7c3afb53d966a07d60efc9d35991749346e0d.
-//! Canonical decompositions, composition pairs, combining classes and L/N ranges.
+//! Unicode 15.1.0 UCD tables for the frozen Qwen BPE pre-tokenizer.
+//! Canonical decompositions, composition pairs, combining classes, and L/N ranges
+//! matching `src/unicode-table.h` from upstream `ServeurpersoCom/yue2.cpp` (MIT).
 
 pub const decompositions = [_][3]u21{
     .{ 0x00C0, 0x0041, 0x0300 },

@@ -1,4 +1,8 @@
-//! Ruach's request-local score and music distributions.
+//! Request-local YuE2 score and music sampling distributions.
+//! Follows the `src/sampling.h` top-k/top-p/windowed-penalty/Philox4x32 pipeline from
+//! upstream `ServeurpersoCom/yue2.cpp` (MIT), with the FTW-4.6B preset defaults and
+//! 3-stream dual-CFG mix documented in `goldhub/YuE2-RS-FTW-4.6B` `INTEGRATION.md`
+//! (`patches/dual-guidance/`, MIT).
 const std = @import("std");
 const common = @import("common.zig");
 const prompt = @import("../qwen_bpe.zig");

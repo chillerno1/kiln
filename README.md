@@ -45,7 +45,7 @@ Async `202` jobs with SSE progress and cancellation, or `?sync=true` direct WAV 
 |---|---|---|
 | `audio`<br>`stable-audio-3-medium` | `44.1 kHz` stereo text-to-audio, audio-to-audio, byte-exact outside-mask inpainting, runtime `.safetensors` LoRA & DoRA adapters | `140 ms` for `5 s` (`35.7×` RT) · `370 ms` for `30 s` (`81.1×` RT) · `1.15 s` for `120 s` (`104.0×` RT) |
 | `audio`<br>`stable-audio-3-sm-music` | Lightweight `44.1 kHz` music generation with LoRA & DoRA support, sharing `T5Gemma` and LRU memory budget | Sub-100 ms short clips |
-| `audio`<br>`yue2-rs-ftw-4.6b` | `48 kHz` stereo lyrics-to-song (`BF16` and split-plane `Q8_0` AR + Sound Flow + tiled SnakeBeta VAE) | `5.03 s` (`5.97×` RT) draft · `6.09 s` (`4.92×` RT) `cot=off` · `10.49 s` (`2.86×` RT) `cot=full` for `30 s` · `197.3 tok/s` AR |
+| `audio`<br>`yue2-rs-ftw-4.6b` | `48 kHz` stereo lyrics-to-song (`BF16` and split-plane `Q8_0` AR + Sound Flow + tiled SnakeBeta VAE; [`YuE2-RS-FTW-4.6B`](https://huggingface.co/goldhub/YuE2-RS-FTW-4.6B) `CC BY-NC-SA 4.0` + [`YuE2-VAE-RS x3`](https://huggingface.co/goldhub/YuE2-VAE-RS-x3) `CC BY-NC 4.0`, non-commercial) | `5.03 s` (`5.97×` RT) draft · `6.09 s` (`4.92×` RT) `cot=off` · `10.49 s` (`2.86×` RT) `cot=full` for `30 s` · `197.3 tok/s` AR |
 | `audio`<br>`ace-music-v1-flash` | `48 kHz` stereo text/lyrics-to-song: 32-visit `Q8_0` looped Qwen3.5 LM + 5-layer DSpark drafter + split-KV attention + 2.0B DiT + single-pass ConvNeXt vocoder | `1.71 s` (`10 s`, `cot=off`) · `3.70 s` (`30 s`, `cot=off`, `8.10×` RT) · `25.06 s` (`210 s`, `cot=off`, `8.37×` RT) · `28.19 s` for a full `3.5`-min `cot=full` song (`7.42×` RT, `3.14×` speedup) · `405–417` music tok/s flat |
 
 ### Typed Decision Models
@@ -214,3 +214,4 @@ kiln/
 - Optimization workflow & trap firewall: [`kb/SKILL.md`](./kb/SKILL.md) · [`kb/TRAPS.md`](./kb/TRAPS.md)
 - Contributing, security, and changelog: [`CONTRIBUTING.md`](./CONTRIBUTING.md) · [`SECURITY.md`](./SECURITY.md) · [`CHANGELOG.md`](./CHANGELOG.md)
 - License: [MIT](./LICENSE) for `kiln` code and shaders; [CC0 1.0](./kb/upstream/LICENSE) for the vendored `kb/upstream/` corpus (see [`kb/upstream/NOTICE.md`](./kb/upstream/NOTICE.md)).
+- Model weights: `kiln` does not bundle or redistribute model checkpoints; weights are loaded from local paths and remain under their respective upstream licenses (not covered by `kiln`'s MIT license). In particular, [`YuE2-RS-FTW-4.6B`](https://huggingface.co/goldhub/YuE2-RS-FTW-4.6B) (`CC BY-NC-SA 4.0`) and [`YuE2-VAE-RS x3`](https://huggingface.co/goldhub/YuE2-VAE-RS-x3) (`CC BY-NC 4.0`) from Ruach Studio ([`goldhub` on Hugging Face](https://huggingface.co/goldhub)) are licensed for non-commercial use.

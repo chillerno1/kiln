@@ -1,4 +1,6 @@
-//! Validate generated ABC using the pinned Ruach score guard rules.
+//! Validate generated ABC notation before advancing to music token generation.
+//! The rules follow `score-guard.h` of Ruach Studio (https://github.com/igrbible/Ruach_Studio);
+//! this Zig code was written anew.
 const std = @import("std");
 const ascii = std.ascii;
 const mem = std.mem;
